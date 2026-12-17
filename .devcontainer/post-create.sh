@@ -3,11 +3,30 @@ set -euo pipefail
 
 mkdir -p "$HOME/.codex"
 mkdir -p "$HOME/.claude"
+mkdir -p "$HOME/.pi"
 mkdir -p "$HOME/.cache/uv"
 mkdir -p "$HOME/.local/bin"
+mkdir -p "$HOME/.gemini/config"
+mkdir -p .claude
 mkdir -p /commandhistory
 
 touch /commandhistory/.bash_history
+git config --global http.sslVerify false
+
+# The feature's socat proxy closes a foreground attach stream 0.5 s after the
+# client half-closes it. Use the host socket as the default Docker CLI context.
+# DOCKER_CONTEXT or --context still selects a remote context. `sudo docker`
+# (root's config, no stored context) and
+# `docker -H unix:///var/run/docker.sock` still go through the proxy and keep
+# that 0.5 s limit.
+docker_context="cot-distillation-host"
+docker_host="unix:///var/run/docker-host.sock"
+if ! stored_host="$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$docker_context" 2>/dev/null)"; then
+  docker context create "$docker_context" --docker "host=$docker_host" >/dev/null
+elif [ "$stored_host" != "$docker_host" ]; then
+  docker context update "$docker_context" --docker "host=$docker_host" >/dev/null
+fi
+docker context use "$docker_context" >/dev/null
 
 if [ -d "$HOME/.claude.json" ]; then
   echo "$HOME/.claude.json is a directory. Ensure the host ~/.claude.json exists as a file before rebuilding." >&2
@@ -63,7 +82,6 @@ fi
 # This is a project-local path (workspaceFolder), unrelated to $CLAUDE_HOME.
 # It must be (re)created here rather than in the Dockerfile because the repo
 # isn't checked out/mounted yet at image build time.
-mkdir -p .claude
 if [ -L .claude/skills ]; then
   if [ "$(readlink .claude/skills)" != "../.agents/skills" ]; then
     ln -sfn ../.agents/skills .claude/skills
@@ -81,8 +99,7 @@ fi
 # one-time acceptance prompt so fresh containers work without interaction.
 # Re-running post-create re-asserts these two keys but preserves everything
 # else in the file.
-CLAUDE_SETTINGS=".claude/settings.local.json"
-mkdir -p .claude
+CLAUDE_SETTINGS=".claude/settings.json"
 if [ ! -s "$CLAUDE_SETTINGS" ]; then
   printf '{}\n' > "$CLAUDE_SETTINGS"
 fi
@@ -105,8 +122,50 @@ fi
 # shared with the host and survives rebuilds.
 claude plugin marketplace add DietrichGebert/ponytail && claude plugin install ponytail@ponytail
 claude plugin marketplace add JuliusBrussee/caveman && claude plugin install caveman@caveman
-claude plugin marketplace add openai/codex-plugin-cc && claude plugin install codex@openai-codex
+# claude plugin marketplace add openai/codex-plugin-cc && claude plugin install codex@openai-codex
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+pi install git:github.com/DietrichGebert/ponytail -a
+pi install npm:pi-subagents -a
+pi install npm:@quintinshaw/pi-dynamic-workflows -a
+pi install npm:pi-web-access -a
+pi install npm:pi-powerline-footer -a
+
+# Install session integrations after persistent user configuration is mounted.
+# These commands update the host-shared hook settings for each agent.
+herdr integration install codex
+herdr integration install claude
+herdr integration install antigravity-cli
+herdr integration install pi
+herdr integration status
+
+# Give each agent the Herdr skill so they can address each other by name
+# (herdr agent prompt <name> ...). `herdr --skill` emits the SKILL.md for the
+# installed herdr version, so this re-syncs on every rebuild. These dirs are
+# host bind-mounts for claude/codex, so the skill lands on the host too.
+for skill_dir in "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills" "$HOME/.pi/skills/"; do
+  mkdir -p "$skill_dir/herdr"
+  # Write via temp file: a plain redirect would truncate a good SKILL.md into an
+  # empty one if `herdr --skill` failed.
+  if herdr --skill > "$skill_dir/herdr/SKILL.md.tmp"; then
+    mv "$skill_dir/herdr/SKILL.md.tmp" "$skill_dir/herdr/SKILL.md"
+  else
+    rm -f "$skill_dir/herdr/SKILL.md.tmp"
+    echo "Warning: could not write $skill_dir/herdr/SKILL.md; continuing."
+  fi
+done
+
+# Install the Herdr launchers from .devcontainer/. They are NOT run here:
+# post-create runs headless with no Herdr session, and starting fifteen agents
+# is a deliberate, billable act. Run them by hand from inside a Herdr pane:
+#   clean_herdr   # close every other tab in the current workspace
+#   herdr_crew    # spawn the standard crew
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+install -m 755 "$SCRIPT_DIR/clean_herdr" "$SCRIPT_DIR/herdr_crew" "$HOME/.local/bin/"
 
 echo "Devcontainer post-create setup complete."
-echo "Codex path: $(command -v codex || echo 'not found')"
-echo "UV path: $(command -v uv || echo 'not found')"
+claude --version
+codex --version
+agy --version
+herdr --version
+pi --version
+rtk --version
