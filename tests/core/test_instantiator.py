@@ -805,3 +805,121 @@ class TestCustomPatternRegistration:
         config = ["_obj_", {"_addr_": "list"}, {"_call_": []}, {"_checktype_": "dict"}]
         with pytest.raises(InstantiationError, match="Type check failed: expected dict, got list"):
             instantiate(config)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_attribute_reads_each_segment_once(deferred: bool) -> None:
+    """Read each property once even when the final value is None."""
+    reads: list[str] = []
+
+    class Source:
+        @property
+        def child(self) -> "Source":
+            reads.append("child")
+            return self
+
+        @property
+        def value(self) -> None:
+            reads.append("value")
+
+    pattern = AttributePattern.model_validate({"_attr_": "child.value"})
+    if deferred:
+        assert pattern.build().runs[0](Source()) is None
+    else:
+        assert pattern.build(PatternResult(runs=[Source()])).runs == [None]
+    assert reads == ["child", "value"]
+
+
+def test_self_reference_still_reports_intermediate_attribute_failure() -> None:
+    """Report the failing segment by position when real returns its owner."""
+    pattern = AttributePattern.model_validate({"_attr_": "real.missing"})
+    with pytest.raises(InstantiationError, match="missing.*intermediate object.*real.missing"):
+        pattern.build(PatternResult(runs=[1]))
+
+
+@pytest.mark.parametrize("alias", ["_call_", "_bind_"])
+def test_argument_snapshot_preserves_local_sharing_and_opaque_values(alias: str) -> None:
+    """Snapshot containers without duplicating shared values or opaque objects."""
+    token = object()
+    shared = [token]
+    raw = {alias: {"left": (shared,), "right": shared}}
+    if alias == "_call_":
+        args = CallPattern.model_validate(raw).call
+    else:
+        args = BindPattern.model_validate(raw).bind
+    shared.clear()
+    assert isinstance(args["left"], tuple)
+    assert args["left"][0] is args["right"]
+    assert args["right"][0] is token
+
+
+@pytest.mark.parametrize(("model", "alias"), [(CallPattern, "_call_"), (BindPattern, "_bind_")])
+def test_argument_cycle_fails_during_validation(model: type[BasePattern], alias: str) -> None:
+    """Reject cycles before argument traversal can recurse indefinitely."""
+    cycle: list[Any] = []
+    cycle.append({"back": cycle})
+    with pytest.raises(ValidationError):
+        model.model_validate({alias: cycle})
+
+
+def test_extra_key_rejects_chain_before_nested_execution() -> None:
+    """Reject extra fields before evaluating their nested chains."""
+    config = {"_obj_": [{"_addr_": "list"}], "extra": ["_obj_", {"_addr_": "int"}, {"_call_": ["bad"]}]}
+    with pytest.raises(ValidationError) as error:
+        instantiate({"nested": config})
+    assert any(item["type"] == "extra_forbidden" and item["loc"] == ("extra",) for item in error.value.errors())
+
+
+def test_registered_coercion_precedes_exact_match_for_new_chains(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply registration order without reinterpreting validated chains."""
+
+    class NumericPattern(BasePattern):
+        number: int = Field(alias="_addr_")
+
+        def build(self, result: Optional[PatternResult] = None) -> PatternResult:
+            return PatternResult(runs=[self.number])
+
+    monkeypatch.setitem(register_pattern.__globals__, "_patterns", [])
+    raw = ["_obj_", {"_addr_": "42"}]
+    original = ObjectPattern.model_validate(raw)
+    register_pattern(NumericPattern)
+    assert instantiate(raw) == 42
+    assert isinstance(original.patterns[0], AddressPattern)
+
+
+def test_final_callback_may_finish_at_deadline_but_not_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Include the last callback in the traversal time budget."""
+    now = 0.0
+
+    def finish(delay: float) -> float:
+        nonlocal now
+        now += delay
+        return delay
+
+    monkeypatch.setattr(math, "sqrt", finish)
+    with patch.dict(instantiate.__globals__, {"monotonic": lambda: now}):
+        chain = ["_obj_", {"_addr_": "math.sqrt"}]
+        assert instantiate([*chain, {"_call_": [MAX_RECURSION_TIME]}]) == MAX_RECURSION_TIME
+        with pytest.raises(InstantiationError, match="recursion time"):
+            instantiate([*chain, {"_call_": [MAX_RECURSION_TIME + 1]}])
+
+
+def test_callback_validation_error_does_not_replay_nested_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Propagate callback validation failures without repeating side effects."""
+    calls: list[int] = []
+
+    def record(value: int) -> int:
+        calls.append(value)
+        return value
+
+    monkeypatch.setattr(math, "sqrt", record)
+    nested = ["_obj_", {"_addr_": "math.sqrt"}, {"_call_": [9]}]
+    with pytest.raises(ValidationError):
+        instantiate(["_obj_", {"_addr_": "structcast.core.instantiator.AddressPattern"}, {"_call_": {"bad": nested}}])
+    assert calls == [9]
+
+
+def test_none_binding_is_a_validation_error() -> None:
+    """Reject missing binding arguments before building a partial."""
+    with pytest.raises(ValidationError):
+        BindPattern.model_validate({"_bind_": None})

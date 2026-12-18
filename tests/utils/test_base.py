@@ -1,6 +1,6 @@
 """Tests for base utility functions."""
 
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime
 from io import StringIO
@@ -14,6 +14,7 @@ import uuid
 import pytest
 from ruamel.yaml import YAML
 from ruamel.yaml.constructor import ConstructorError
+from ruamel.yaml.representer import RepresenterError
 
 import structcast.utils.base as base_module
 from structcast.utils.base import (
@@ -639,3 +640,125 @@ class TestImportTargetValidation:
         """Test target validation honours the globally configured checks, not just the keyword arguments."""
         with configure_security_context(protected_member_check=False):
             assert import_from_address("os._exit") is os._exit
+
+
+@pytest.mark.parametrize("parallel", [False, True], ids=["reentrant", "parallel"])
+def test_overlapping_yaml_loads_keep_both_documents(parallel: bool) -> None:
+    """Finish a second load while the first parser is reading its stream."""
+
+    class NestedRead(StringIO):
+        def read(self, size: Any = -1) -> str:
+            if self.tell() == 0:
+                return super().read(3)
+            if self.tell() == 3:
+                if parallel:
+                    inner = pool.submit(load_yaml_from_string, "inner: 2").result(timeout=5)
+                else:
+                    inner = load_yaml_from_string("inner: 2")
+                assert inner == {"inner": 2}
+            return super().read(size)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert load_yaml_from_stream(NestedRead("outer: 1")) == {"outer": 1}
+
+
+def test_default_yaml_recovers_after_dump_failure() -> None:
+    """A failed dump must not silently empty the next document."""
+    with pytest.raises(RepresenterError):
+        dump_yaml_to_string(range(2))
+    assert load_yaml_from_string(dump_yaml_to_string({"valid": True})) == {"valid": True}
+
+
+def test_yaml_representer_stays_on_supplied_instance() -> None:
+    """Existing and future safe dumpers must not inherit a custom representer."""
+
+    @dataclass
+    class LocalRecord:
+        value: int
+
+    existing = YAML(typ="safe", pure=True)
+    supplied = YAML(typ="safe", pure=True)
+    record = LocalRecord(1)
+    dump_yaml(record, StringIO(), instance=supplied)
+    output = StringIO()
+    supplied.dump(record, output)
+    assert "LocalRecord" in output.getvalue()
+    for other in (existing, YAML(typ="safe", pure=True)):
+        with pytest.raises(RepresenterError):
+            other.dump(record, StringIO())
+
+
+def test_yaml_finds_custom_objects_after_a_cycle() -> None:
+    """A back reference must not prevent registration of later siblings."""
+    data: list[Any] = []
+    data.extend([data, YAMLDumpDefaultTagClass("after")])
+    restored = load_yaml_from_string(dump_yaml_to_string(data))
+    assert restored[0] is restored
+    assert restored[1] == data[1]
+
+
+def test_failed_yaml_dump_preserves_destination(tmp_path: Path) -> None:
+    """Failed serialization leaves the original file and no temporary output."""
+    target = tmp_path / "config.yaml"
+    target.write_text("original")
+    with pytest.raises(RepresenterError):
+        dump_yaml(range(2), target)
+    assert target.read_text() == "original"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_yaml_pathlike_replaces_symlink_target(tmp_path: Path) -> None:
+    """Custom paths follow links and retain destination permissions."""
+    target = tmp_path / "config.yaml"
+    target.touch()
+    target.chmod(0o640)
+    link = tmp_path / "link.yaml"
+    link.symlink_to(target)
+
+    class OutputPath(os.PathLike[str]):
+        def __fspath__(self) -> str:
+            return str(link)
+
+    dump_yaml({"updated": True}, OutputPath())
+    assert link.is_symlink()
+    assert load_yaml(target) == {"updated": True}
+    assert target.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("use_settings", [True, False])
+def test_security_settings_isolate_dunder_sets(use_settings: bool) -> None:
+    """Neither input nor returned sets can change the active policy."""
+    blocked = {"__blocked__"}
+    with configure_security_context():
+        if use_settings:
+            configure_security(SecuritySettings(dangerous_dunders=blocked))
+        else:
+            configure_security(dangerous_dunders=blocked)
+        blocked.clear()
+        get_security_settings().dangerous_dunders.clear()
+        assert get_security_settings().dangerous_dunders == {"__blocked__"}
+
+
+def test_attribute_path_preserves_escaped_keys() -> None:
+    """Quoted keys keep trailing quotes, backslashes and numeric text."""
+    parts = ("root", 2, "2", "a.b\\c'\"", "end\"'")
+    assert base_module.split_attribute(base_module.convert_parts_to_string(parts)) == parts
+
+
+def test_attribute_path_rejects_trailing_newline() -> None:
+    """Validation must consume the entire path."""
+    with pytest.raises(ValueError, match="Invalid attribute path"):
+        base_module.split_attribute("root.value\n")
+
+
+def test_find_path_prefers_local_then_first_registered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Local files override registered directories in registration order."""
+    monkeypatch.chdir(tmp_path)
+    first, second = tmp_path / "first", tmp_path / "second"
+    for directory in (first, second):
+        directory.mkdir()
+        (directory / "config.yaml").touch()
+    with temporary_registered_dir(first), temporary_registered_dir(second):
+        assert find_path("config.yaml") == first / "config.yaml"
+        Path("config.yaml").touch()
+        assert find_path("config.yaml") == tmp_path / "config.yaml"

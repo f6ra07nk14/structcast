@@ -1,9 +1,13 @@
 """Tests for lazy import utilities."""
 
+from copy import copy, deepcopy
 import importlib
 from pathlib import Path
+import pickle
+import subprocess
+import sys
 from types import ModuleType
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -125,3 +129,107 @@ class TestTryImport:
         with pytest.raises(ValueError, match="other failure"):
             with try_import():
                 raise ValueError("other failure")
+
+
+def test_selected_snapshot_and_directory_do_not_resolve_exports() -> None:
+    """Keep hidden globals and unresolved values out of namespace snapshots."""
+    values = {"__name__": "sample", "__all__": ["later", "items", "later"], "items": [], "hidden": 1}
+    module = LazySelectedImporter("sample", values, {"missing": ["later"]})
+    snapshot = vars(module)
+    assert dir(module) == ["__all__", "__name__", "items", "later"]
+    assert set(snapshot) == {"__name__", "__all__", "items"}
+    assert not hasattr(module, "hidden")
+    assert snapshot.pop("items") is module.items
+    assert module.items is values["items"]
+
+
+def test_selected_missing_exports_are_reported_together() -> None:
+    """Distinguish missing sources from an explicit None binding."""
+    values = {"__name__": "sample", "__all__": ["first", "empty", "last"], "empty": None}
+    with pytest.raises(ImportError) as error:
+        LazySelectedImporter("sample", values)
+    message = str(error.value)
+    assert "first" in message
+    assert "last" in message
+    assert "empty" not in message
+
+
+@pytest.mark.parametrize(
+    ("bindings", "sources"),
+    [
+        ({}, {"left": ["Value"], "right": ["Value"]}),
+        ({}, {"Value": [], "right": ["Value"]}),
+        ({"Value": None}, {"right": ["Value"]}),
+    ],
+)
+def test_selected_conflicting_public_sources(bindings: dict[str, Any], sources: dict[str, list[str]]) -> None:
+    """Reject ambiguous exports before trying to import either source."""
+    with pytest.raises(ImportError, match="Value"):
+        LazySelectedImporter("sample", {"__name__": "sample", "__all__": ["Value"], **bindings}, sources)
+
+
+def test_selected_deletion_only_restores_lazy_bindings() -> None:
+    """Accept repeated sources and ignore conflicts over hidden names."""
+    values = {"__name__": "collections", "__all__": ["Mapping", "ordinary"], "ordinary": None}
+    sources = {"abc": ["Mapping", "Mapping", "hidden"], "other": ["hidden"]}
+    module = LazySelectedImporter("collections", values, sources)
+    before = vars(module)
+    mapping = module.Mapping
+    assert "Mapping" not in before
+    assert vars(module)["Mapping"] is mapping
+    assert not hasattr(module, "abc")
+    module.Mapping = module.ordinary
+    assert module.Mapping is None
+    del module.Mapping
+    del module.ordinary
+    assert module.Mapping is mapping
+    assert not hasattr(module, "ordinary")
+
+
+@pytest.mark.parametrize("name", ["__all__", "__dict__", "__class__"])
+def test_selected_protected_attributes(name: str) -> None:
+    """Preserve the declared export order and protect module protocol attributes."""
+    module = LazySelectedImporter("sample", {"__name__": "sample", "__all__": ["z", "a"], "z": 1, "a": 2})
+    with pytest.raises(AttributeError):
+        setattr(module, name, ())
+    with pytest.raises(AttributeError):
+        delattr(module, name)
+    assert module.__all__ == ("z", "a")
+
+
+def test_selected_native_import_and_reload_in_fresh_process() -> None:
+    """Preserve module references and refresh exports even across importer self-reload."""
+    script = """
+import importlib
+import sys
+from structcast.utils import lazy_import
+from structcast.utils.lazy_import import LazySelectedImporter
+
+modules = [lazy_import] + [importlib.import_module("structcast." + name) for name in (
+    "core.base", "core.instantiator", "core.specifier", "core.template",
+    "utils.base", "utils.dataclasses", "utils.types",
+)]
+for module in modules:
+    name = module.__name__
+    parent, _, child = name.rpartition(".")
+    assert isinstance(module, LazySelectedImporter)
+    assert importlib.reload(module) is module
+    assert type(module) is lazy_import.LazySelectedImporter
+    assert sys.modules[name] is getattr(sys.modules[parent], child) is module
+    assert module.__spec__.name == name
+    assert module.__loader__ is module.__spec__.loader
+    assert module.__package__ == parent
+    namespace = {}
+    exec(f"from {name} import *", namespace)
+    assert namespace.keys() - {"__builtins__"} == set(module.__all__)
+assert LazySelectedImporter is not lazy_import.LazySelectedImporter
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+@pytest.mark.parametrize("transform", [copy, deepcopy, pickle.dumps])
+def test_selected_copy_and_pickle_raise_type_error(transform: Callable[[Any], Any]) -> None:
+    """Reject copying and pickling through the standard library protocols."""
+    module = LazySelectedImporter("sample", {"__name__": "sample", "__all__": []})
+    with pytest.raises(TypeError):
+        transform(module)
