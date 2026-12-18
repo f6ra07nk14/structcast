@@ -9,8 +9,7 @@ RUN apt-get update && \
     && rm -rf /var/lib/apt/lists/*
 
 # Define Python versions variable
-# Note: Python 3.14 is excluded as it's not yet supported by pydantic-core/PyO3
-ARG PYTHON_VERSIONS="3.9 3.10 3.11 3.12 3.13"
+ARG PYTHON_VERSIONS="3.9 3.10 3.11 3.12 3.13 3.14 3.15"
 
 # Set working directory
 ENV HOME=/app
@@ -18,6 +17,7 @@ WORKDIR /app
 
 # Configure UV cache directory (persistent across HOME changes)
 ENV UV_CACHE_DIR=/app/.cache/uv
+ENV UV_PYTHON_INSTALL_DIR=/app/.local/share/uv/python
 
 # Install multiple Python versions
 RUN uv python install $PYTHON_VERSIONS --preview
