@@ -774,6 +774,10 @@ class FlexSpec(_Spec):
         """Serialize the model."""
         res = handler(self)
         if isinstance(res, dict) and _ALIAS_SPEC in res:
+            # A list of sources can start with a literal "_obj_" path.
+            values = res[_ALIAS_SPEC]
+            if isinstance(self.structure, list) and isinstance(values, list) and object_candidate(values):
+                values[0] = {_ALIAS_SPEC: values[0]}
             return res if self.pipe else res[_ALIAS_SPEC]
         return res
 

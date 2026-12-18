@@ -9,7 +9,7 @@ from pydantic import BaseModel, ValidationError
 import pytest
 
 from structcast.core.constants import SPEC_SOURCE
-from structcast.core.exceptions import SpecError
+from structcast.core.exceptions import InstantiationError, SpecError
 from structcast.core.instantiator import ObjectPattern
 from structcast.core.specifier import (
     SPEC_CONSTANT,
@@ -1122,3 +1122,114 @@ class TestWithPipe:
         for invalid in ("nope", 5, {"x": 1}):
             with pytest.raises(ValidationError):
                 WithPipe.model_validate({"_pipe_": invalid})
+
+
+def test_nested_source_named_obj_survives_deferred_round_trip() -> None:
+    """An escaped data key must never turn into an executable chain on reload."""
+    model = FlexSpec.model_validate([[{"_spec_": "_obj_"}, ["_addr_", "list"]], "placeholder: x"])
+    data = {"_obj_": 1, "_addr_": 2, "list": 3}
+    for spec in (model, FlexSpec.model_validate_json(model.model_dump_json())):
+        assert spec(data)({"x": 4}) == [[1, [2, 3]], 4]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_raw_options_survive_copy_and_serialization(enabled: bool) -> None:
+    """Explicit False also overrides the global setting."""
+    original = RawSpec.model_validate("a")
+    assert original.model_dump() == "a"
+    assert original.construct_kwargs["support_object_pattern"] is None
+    updated = original.model_copy(update={"raw": "b", "support_object_pattern": enabled})
+    assert updated({"a": 1, "b": 2}) == 2
+    assert updated.construct_kwargs["support_object_pattern"] is enabled
+    assert RawSpec.model_validate_json(updated.model_dump_json()).support_object_pattern is enabled
+    assert original({"a": 1}) == 1
+
+
+@pytest.mark.parametrize("deferred", [True, False])
+def test_flex_pipe_runs_once_after_skip(deferred: bool) -> None:
+    """The pow function needs both unskipped inputs and cannot be called again on the scalar result."""
+    model = FlexSpec.model_validate({"_spec_": ["skip:", "x", "y"], "_pipe_": ["_obj_", {"_addr_": "pow"}]})
+    assert model.placeholder_depth == 0
+    if deferred:
+        structure = FlexSpec.model_validate(["skip:", "placeholder: x", "y"]).structure
+        model = model.model_copy(update={"structure": structure})
+        assert model.placeholder_depth == 1
+        assert model({"y": 3})({"x": 2}) == 8
+    else:
+        assert model({"x": 2, "y": 3}) == 8
+
+
+def test_access_reads_once_and_copies_only_the_final_value() -> None:
+    """One descriptor read and one copy suffice even for a long path."""
+
+    class Leaf:
+        reads = 0
+        copies = 0
+
+        @property
+        def value(self) -> "Leaf":
+            self.reads += 1
+            return self
+
+        def __deepcopy__(self, memo: dict[int, Any]) -> "Leaf":
+            Leaf.copies += 1
+            return Leaf()
+
+    leaf = Leaf()
+    data: Any = leaf
+    for _ in range(1100):
+        data = [data]
+    result = access(data, (0,) * 1100 + ("value",), return_type=ReturnType.DEEP_COPY, support_attribute=True)
+    assert isinstance(result, Leaf)
+    assert result is not leaf
+    assert (leaf.reads, Leaf.copies) == (1, 1)
+    assert access(leaf, (), return_type=ReturnType.DEEP_COPY) is not leaf
+    assert Leaf.copies == 2
+
+
+@pytest.mark.parametrize("traverse", [convert_spec, lambda spec: construct({}, spec)])
+@pytest.mark.parametrize("depth", [99, 100, 101])
+def test_spec_traversal_depth_boundary(traverse: Any, depth: int) -> None:
+    """Depth counts container edges independently of source path length."""
+    value: Any = 1
+    for _ in range(depth):
+        value = [value]
+    if depth == 99:
+        assert traverse(value)
+    else:
+        with pytest.raises(SpecError, match="depth"):
+            traverse(value)
+
+
+def test_invalid_nested_pattern_never_becomes_data() -> None:
+    """An explicit chain with extra keys cannot fall through to a mapping."""
+    invalid = {"_obj_": [{"_addr_": "list"}], "extra": "path"}
+    with pytest.raises(ValidationError):
+        FlexSpec.model_validate({"nested": invalid})
+    with pytest.raises(ValidationError):
+        construct({}, invalid, support_object_pattern=True)
+    assert construct({}, invalid, support_object_pattern=False) == invalid
+
+
+def test_copy_rebuilds_only_replaced_pipe() -> None:
+    """A new validated tuple must not inherit the old callable."""
+    source = RawSpec.model_validate({"_spec_": "x", "_pipe_": ["_obj_", {"_addr_": "int"}]})
+    assert source({"x": "007"}) == 7
+    step = ObjectPattern.model_validate(["_obj_", {"_addr_": "len"}])
+    updated = source.model_copy(update={"pipe": (step,)})
+    assert updated({"x": "007"}) == 3
+    assert source({"x": "007"}) == 7
+    assert source.model_copy(update={"pipe": ()})({"x": "007"}) == "007"
+
+
+def test_construct_propagates_pattern_depth() -> None:
+    """A single step consumes one level beyond the surrounding mappings."""
+    value: Any = ["_obj_", {"_addr_": "list"}]
+    for _ in range(98):
+        value = {"child": value}
+    result = construct({}, value, support_object_pattern=True)
+    for _ in range(98):
+        result = result["child"]
+    assert result is list
+    with pytest.raises(InstantiationError, match="depth"):
+        construct({}, {"child": value}, support_object_pattern=True)
