@@ -1,3 +1,48 @@
+## [3.0.0](https://github.com/f6ra07nk14/structcast/compare/v2.1.0...v3.0.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** PatternResult uses deadline, ObjectPattern exposes patterns, and pipes are tuples. Explicit invalid patterns raise ValidationError. Template variables are frozen.
+
+### 📦 Other
+
+* add additional Claude plugins to post-create setup ([dcd86e7](https://github.com/f6ra07nk14/structcast/commit/dcd86e765b2a981cb886d9e240883ad653afda4e))
+* Enhance devcontainer setup and agent skills ([80a85fd](https://github.com/f6ra07nk14/structcast/commit/80a85fdcf9fc8b29fe7c8201594a7e4b9c88c3a8))
+
+
+### 🦊 CI/CD
+
+* detect test image changes across the full push ([2f6aa6a](https://github.com/f6ra07nk14/structcast/commit/2f6aa6aa4a30307a8460e022791bbacc5512a16f))
+* exercise Python 3.14 and 3.15 with pinned Pydantic environments ([11a3b86](https://github.com/f6ra07nk14/structcast/commit/11a3b86261ada5701d70f7549d1d8e2d7d2ba720))
+
+
+### 📔 Docs
+
+* **core:** describe pattern deadlines, cache ownership and template merging ([e1af30c](https://github.com/f6ra07nk14/structcast/commit/e1af30c68e2a80d6f257cad56cf47e06f118a03f))
+* describe API behavior and move lazy import history out of source ([2d836df](https://github.com/f6ra07nk14/structcast/commit/2d836dffacfb0f8d315b7d8fd6cbf5c158b0ffc6))
+
+
+### 🔧 Fixes
+
+* **ci:** pin stable Python builds and use Pydantic 2.14.4 for Python 3.15 checks ([84a00db](https://github.com/f6ra07nk14/structcast/commit/84a00db991f64b5f658d471136a8b12893caa73d))
+* **core:** bound recursive pattern validation and reject malformed nested pipes ([9a7cbfe](https://github.com/f6ra07nk14/structcast/commit/9a7cbfee0c428eed02d445327563bb895274404b))
+* remove unused import of get_default_dir from base.py ([fd6b843](https://github.com/f6ra07nk14/structcast/commit/fd6b8437f917f09630ba21b124d45de41bac1d5f))
+* **specifier:** preserve escaped object keys across deferred round trips ([f692cdd](https://github.com/f6ra07nk14/structcast/commit/f692cdd50958c8907d4f0a039a04fbfa9d8111b4))
+* **utils:** preserve module metadata and isolate YAML operations ([6ae45fa](https://github.com/f6ra07nk14/structcast/commit/6ae45fab759badd10cd1770a0f3d3fdb4e41ba20))
+* **yaml:** prevent atomic writes from replacing special files ([27cdb83](https://github.com/f6ra07nk14/structcast/commit/27cdb835c3ebeecbdd285e6fcf60484dd34e6583))
+
+
+### 🔨 Refactor
+
+* **core:** validate pattern chains once and refresh source-dependent caches ([6583992](https://github.com/f6ra07nk14/structcast/commit/65839920db99d68f57c76e0f69d48eec95de0aa0))
+
+
+### 🚨 Tests
+
+* align existing assertions with validated patterns and monotonic deadlines ([0d8a157](https://github.com/f6ra07nk14/structcast/commit/0d8a1573d0e2c8b99f07887e8def4176c5a12c47))
+* cover pattern execution, template merging, module reload and YAML isolation ([63b4b38](https://github.com/f6ra07nk14/structcast/commit/63b4b3867332e109734e358ed695a363efe45bf9))
+
 ## [2.1.0](https://github.com/f6ra07nk14/structcast/compare/v2.0.0...v2.1.0) (2026-08-16)
 
 
