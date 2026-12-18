@@ -1,6 +1,6 @@
 """Tests for specifier module."""
 
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, Optional, Union
@@ -1233,3 +1233,28 @@ def test_construct_propagates_pattern_depth() -> None:
     assert result is list
     with pytest.raises(InstantiationError, match="depth"):
         construct({}, {"child": value}, support_object_pattern=True)
+
+
+def test_mapping_factory_and_numeric_keys_survive_both_traversals() -> None:
+    """Conversion and construction preserve dictionary behavior for missing keys."""
+    spec = convert_spec(defaultdict(list, {1: "x"}))
+    assert spec.default_factory is list
+    result = construct({"x": 42}, spec)
+    assert result[1] == 42
+    assert result[2] == []
+
+
+@pytest.mark.parametrize("traverse", [convert_spec, construct])
+def test_spec_deadline_is_checked_after_last_node(traverse: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful final operation may still have crossed the deadline."""
+    ticks = iter([0.0, 0.0, 31.0])
+    monkeypatch.setitem(traverse.__globals__, "monotonic", lambda: next(ticks))
+    with pytest.raises(SpecError, match="time exceeded"):
+        traverse(1) if traverse is convert_spec else traverse({}, 1)
+
+
+@pytest.mark.parametrize("invalid", [False, 0, "", {}])
+def test_nested_spec_does_not_reinterpret_invalid_pipe_as_data(invalid: Any) -> None:
+    """A nested wrapper remains a spec even if its pipe is malformed."""
+    with pytest.raises(ValidationError):
+        FlexSpec.model_validate({"_spec_": {"_spec_": "x", "_pipe_": invalid}})

@@ -923,3 +923,11 @@ def test_none_binding_is_a_validation_error() -> None:
     """Reject missing binding arguments before building a partial."""
     with pytest.raises(ValidationError):
         BindPattern.model_validate({"_bind_": None})
+
+
+def test_recursive_chain_fails_before_execution() -> None:
+    """A cycle through object steps must fail validation without exhausting the stack."""
+    chain: list[Any] = ["_obj_"]
+    chain.append(chain)
+    with pytest.raises(ValidationError, match="depth"):
+        instantiate(chain)

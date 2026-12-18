@@ -755,3 +755,12 @@ def test_sequence_mapping_keeps_type_when_merging_template() -> None:
     result = extend_structure([item])
     assert result == [{"host": "localhost", "region": "west"}]
     assert isinstance(result[0], OrderedDict)
+
+
+def test_ordered_mapping_can_be_replaced_by_scalar_or_merged_in_sequence() -> None:
+    """Only mapping results should use the original mapping constructor."""
+    assert extend_structure(OrderedDict(_jinja_json_="42")) == 42
+    item = OrderedDict(_jinja_json_='{"x": 1}', y=2)
+    result = extend_structure([item])
+    assert isinstance(result[0], OrderedDict)
+    assert list(result[0].items()) == [("y", 2), ("x", 1)]

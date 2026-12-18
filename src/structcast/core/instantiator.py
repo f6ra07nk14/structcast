@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sized
+from contextvars import ContextVar
 from dataclasses import field
 from functools import lru_cache, partial
 from logging import getLogger
@@ -298,6 +299,10 @@ class BindPattern(BasePattern):
 _PATTERNS_SERIALIZER = TypeAdapter(tuple[SerializeAsAny[BasePattern], ...])
 
 
+# Each dynamic adapter starts a new validation traversal, outside Pydantic's recursion guard.
+_chain_depth = ContextVar("chain_depth", default=0)
+
+
 @lru_cache(maxsize=1)
 def _pattern_adapter(registered: tuple[type[BasePattern], ...]) -> TypeAdapter[tuple[BasePattern, ...]]:
     choices = (*registered, AddressPattern, AttributePattern, CallPattern, BindPattern, ObjectPattern)
@@ -324,7 +329,14 @@ class ObjectPattern(BasePattern):
     @field_validator("patterns", mode="before")
     @classmethod
     def _validate_patterns(cls, value: Any) -> tuple[BasePattern, ...]:
-        return _pattern_adapter(tuple(_patterns)).validate_python(value)
+        depth = _chain_depth.get()
+        if depth >= MAX_RECURSION_DEPTH:
+            raise ValueError(f"Maximum recursion depth exceeded: {MAX_RECURSION_DEPTH}")
+        token = _chain_depth.set(depth + 1)
+        try:
+            return _pattern_adapter(tuple(_patterns)).validate_python(value)
+        finally:
+            _chain_depth.reset(token)
 
     @model_serializer(mode="plain")
     def _serialize_model(self, info: SerializationInfo) -> list[Any]:
@@ -346,12 +358,14 @@ class ObjectPattern(BasePattern):
     def build(self, result: Optional[PatternResult] = None) -> PatternResult:
         """Build the runnable from the pattern."""
         res_t, ptns, runs, depth, deadline = validate_pattern_result(result)
-        new = res_t(depth=depth + 1, deadline=deadline)
+        chain_result = res_t(depth=depth + 1, deadline=deadline)
         for ptn in self.patterns:
-            new = ptn.build(new)
-        if len(new.runs) == 1:
-            return res_t(patterns=ptns + [self], runs=runs + new.runs, depth=depth, deadline=deadline)
-        raise InstantiationError(f"ObjectPattern did not result in a single object (got {new.runs}): {new.patterns}")
+            chain_result = ptn.build(chain_result)
+        if len(chain_result.runs) == 1:
+            return res_t(patterns=ptns + [self], runs=runs + chain_result.runs, depth=depth, deadline=deadline)
+        raise InstantiationError(
+            f"ObjectPattern did not result in a single object (got {chain_result.runs}): {chain_result.patterns}"
+        )
 
 
 def instantiate(cfg: Any, *, __depth__: int = 0, __deadline__: Optional[float] = None) -> Any:

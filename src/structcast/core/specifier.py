@@ -769,6 +769,14 @@ class FlexSpec(_Spec):
             return raw
         return {_ALIAS_SPEC: raw}
 
+    @field_validator("structure")
+    @classmethod
+    def _check_wrapper(cls, value: Any) -> Any:
+        # A valid wrapper already matched RawSpec or ObjectSpec in the union.
+        if isinstance(value, dict) and _ALIAS_SPEC in value and _ALIAS_PIPE in value:
+            raise ValueError("Invalid nested specification with pipe.")
+        return value
+
     @model_serializer(mode="wrap")
     def _serialize_model(self, handler: SerializerFunctionWrapHandler) -> Any:
         """Serialize the model."""
