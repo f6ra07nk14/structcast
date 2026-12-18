@@ -135,12 +135,12 @@ class MultiplyPattern(BasePattern):
     factor: int = Field(alias="_multiply_")  # Must use Field(alias=...)
     
     def build(self, result: Optional[PatternResult] = None) -> PatternResult:
-        res_t, ptns, runs, depth, start = validate_pattern_result(result)  # Required
+        res_t, ptns, runs, depth, deadline = validate_pattern_result(result)  # Required
         if not runs:
             raise InstantiationError("No value to multiply.")
         runs, last = runs[:-1], runs[-1]  # Extract last object from stack
         new_value = last * self.factor
-        return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, start=start)
+        return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, deadline=deadline)
 
 register_pattern(MultiplyPattern)  # Register globally
 instantiate({"_obj_": [{"_addr_": "int"}, {"_call_": ["10"]}, {"_multiply_": 3}]})  # → 30

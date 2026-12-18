@@ -23,7 +23,7 @@ Shared utilities live in `src/structcast/utils/`:
 - **Pydantic v2 models with aliases**: Pattern classes use `Field(alias="_addr_")` etc. Always use `model_validate()` not direct constructors in tests. Config: `frozen=True, extra="forbid", serialize_by_alias=True`.
 - **Global settings via `configure_*` functions**: Each subsystem (`security`, `spec`, `jinja`) uses a module-level `_*_settings` dataclass instance mutated by `configure_*()`. Tests must restore defaults after modification.
 - **Custom `@dataclass` wrapper** (`utils/dataclasses.py`): Use `from structcast.utils.dataclasses import dataclass` instead of `dataclasses.dataclass` — it adds `kw_only`/`slots` on 3.10+.
-- **Recursion safety**: `instantiate()` and `convert_spec()` enforce `MAX_RECURSION_DEPTH` (100) and `MAX_RECURSION_TIME` (30s) from `core/constants.py`. Internal params `__depth__` and `__start__` must not be set by callers.
+- **Recursion safety**: `instantiate()`, `convert_spec()`, `construct()` and `extend_structure()` enforce `MAX_RECURSION_DEPTH` (100) and `MAX_RECURSION_TIME` (30s) from `core/constants.py`. Internal params `__depth__` and `__deadline__` must not be set by callers.
 - **Google-style docstrings**: Enforced by ruff rule `D` with `convention = "google"`.
 - **Python 3.9 compatibility**: Target is `py39`. Use `from __future__ import annotations` or `typing_extensions` for newer typing features. No walrus operators in hot paths; `Union[X, Y]` over `X | Y`.
 
@@ -43,7 +43,7 @@ ruff format src tests     # format
 # Type checking
 mypy src && mypy tests
 
-# Full matrix (Python 3.9–3.13 × Pydantic 2.11.x–2.12.x)
+# Full matrix (Python 3.9–3.15 with selected Pydantic versions (see tox.ini))
 tox
 ```
 

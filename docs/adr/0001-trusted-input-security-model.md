@@ -77,7 +77,7 @@ appearance of a guard at the cost of blocking legitimate `os.path` use.
 
 These remain and are the honest extent of the library's defences:
 
-- **Attribute-access validation** — dangerous dunders are always blocked; non-ASCII, protected (`_foo`) and private
+- **Attribute-access validation** — names in the configured dangerous dunder set are always blocked; non-ASCII, protected (`_foo`) and private
   (`__foo`) names are blocked by default, for `_attr_` paths and for the target half of an address.
 - **YAML safe loader** — `ruamel.yaml` runs with `typ="safe"`, so standard `!!python/…` tags do not construct
   objects. StructCast's `!<address>` tags are the deliberate exception.

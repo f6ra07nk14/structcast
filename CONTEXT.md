@@ -60,3 +60,39 @@ origin. See `docs/adr/0001-trusted-input-security-model.md`.
 A directory added with `register_dir()` (removed with `unregister_dir()`) that `find_path()` searches when it is given
 a *relative* path that does not resolve against the current working directory. Absolute paths never consult the list.
 The list is only a search path — it confines nothing.
+
+## Pattern chain and deadline
+
+An explicit `_obj_` declares a chain. Each step uses the first matching registered pattern, then the built-ins
+in their declared order. Validation produces the `ObjectPattern.patterns` tuple. Each occurrence executes independently.
+Invalid chains fail validation. An exception from a callback propagates without retrying the chain as ordinary data.
+
+A deadline is an absolute reading of the monotonic clock shared by nested traversals. A custom pattern passes the
+deadline returned by `validate_pattern_result()` to the next `PatternResult`. Checks at node entry and before
+successful return cannot interrupt a running callback or undo its effects.
+
+## Placeholder and pipe
+
+A placeholder defers construction until another input is supplied. A pipe is an ordered tuple of object patterns
+applied once to the completed value at its own level, after skipped entries have been removed. The serialized
+form still accepts a single pattern or a list. Replacing a validated source or pipe invalidates its derived cache.
+Use field names and validated values for `model_copy(update=...)`. Validate raw configuration with `model_validate()`.
+Direct edits inside nested pattern arguments or spec containers do not invalidate cached results.
+
+## Template group
+
+A template group supplies named values to a template. Merge like groups in input order, with later values winning,
+before applying shared values to every group. Shared values override named group keys. A key in both shared and
+default parameters is invalid. A template compiled from unchanged source keeps its environment and exposes
+its variables as a frozen set. New compilations use the current environment.
+
+## YAML instance
+
+StructCast reuses its default YAML instance for sequential operations, isolates overlapping operations and discards
+failed instances. Callers manage the lifetime and concurrency of instances they supply. File output replaces the
+resolved destination after a successful write. Caller-owned streams receive output directly and cannot be rolled back.
+
+## Public module member
+
+The eight selected-import modules expose the names in `__all__` and separately allow Python module protocol
+attributes. The original import metadata belongs to the module even when its public members are loaded lazily.
