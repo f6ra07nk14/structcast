@@ -8,7 +8,6 @@ from functools import lru_cache, partial
 from logging import getLogger
 from pathlib import Path
 from time import monotonic
-from types import GenericAlias
 from typing import TYPE_CHECKING, Annotated, Any, Optional, Union, cast
 
 from pydantic import (
@@ -306,7 +305,7 @@ _chain_depth = ContextVar("chain_depth", default=0)
 def _pattern_adapter(registered: tuple[type[BasePattern], ...]) -> TypeAdapter[tuple[BasePattern, ...]]:
     choices = (*registered, AddressPattern, AttributePattern, CallPattern, BindPattern, ObjectPattern)
     step = cast(Any, Annotated)[cast(Any, Union)[choices], Field(union_mode="left_to_right")]
-    return TypeAdapter(GenericAlias(tuple, (step, ...)))
+    return TypeAdapter(cast(Any, tuple)[step, ...])
 
 
 class ObjectPattern(BasePattern):
