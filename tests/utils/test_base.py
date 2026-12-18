@@ -762,3 +762,13 @@ def test_find_path_prefers_local_then_first_registered(tmp_path: Path, monkeypat
         assert find_path("config.yaml") == first / "config.yaml"
         Path("config.yaml").touch()
         assert find_path("config.yaml") == tmp_path / "config.yaml"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Named pipes require os.mkfifo")
+def test_yaml_does_not_replace_fifo(tmp_path: Path) -> None:
+    """An atomic file replacement must never destroy a named pipe."""
+    target = tmp_path / "pipe"
+    os.mkfifo(target)
+    with pytest.raises(OSError, match="regular file"):
+        dump_yaml({"x": 1}, target)
+    assert target.is_fifo()

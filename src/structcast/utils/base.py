@@ -11,7 +11,7 @@ from logging import getLogger
 import os
 from pathlib import Path
 import re
-from stat import S_IMODE
+from stat import S_IMODE, S_ISREG
 from threading import Lock
 from types import ModuleType
 from typing import IO, TYPE_CHECKING, Any, Callable, Optional, TypeVar, Union, cast, overload
@@ -597,9 +597,11 @@ def dump_yaml(data: Any, stream: Union[PathLike, IO], *, instance: Optional[YAML
         except FileNotFoundError:
             destination = path.resolve()
         try:
-            mode = S_IMODE(destination.stat().st_mode)
+            mode = destination.stat().st_mode
         except FileNotFoundError:
             mode = None
+        if mode is not None and not S_ISREG(mode):
+            raise OSError(f"YAML destination must be a regular file: {destination}")
 
         temporary = destination.with_name(f".{uuid4().hex}.tmp")
         # Respect the umask for new files and keep replacements private until complete.
@@ -608,7 +610,7 @@ def dump_yaml(data: Any, stream: Union[PathLike, IO], *, instance: Optional[YAML
             with os.fdopen(fd, "w", encoding="utf-8") as fout:
                 manager.instance.dump(data, fout)
             if mode is not None:
-                temporary.chmod(mode)
+                temporary.chmod(S_IMODE(mode))
             os.replace(temporary, destination)
         except BaseException:
             temporary.unlink(missing_ok=True)
