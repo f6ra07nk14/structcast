@@ -85,12 +85,12 @@ class TestLazySelectedImporter:
         assert loaded_module.SENTINEL == 99
         assert loaded_class.value == 7
 
-    def test_dir_and_reduce_raises_due_to_class_lookup(self) -> None:
-        """It exposes directory entries and currently raises on reduce."""
+    def test_dir_and_reduce_rejects_serialization(self) -> None:
+        """Expose directory entries and reject serialization like a native module."""
         module_globals = {"__name__": "fake_pkg", "__file__": "/tmp/fake_pkg/__init__.py", "__all__": ["Foo"]}
         importer = LazySelectedImporter("fake_pkg", module_globals, imported_structure={"sub": ["Foo"]})
         assert "Foo" in importer.__dir__()
-        with pytest.raises(AttributeError, match='has no attribute "__class__"'):
+        with pytest.raises(TypeError):
             LazySelectedImporter.__reduce__(importer)
 
 

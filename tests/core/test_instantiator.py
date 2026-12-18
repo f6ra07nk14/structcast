@@ -11,7 +11,7 @@ from pydantic import Field, ValidationError
 import pytest
 
 from structcast.core.constants import MAX_RECURSION_DEPTH, MAX_RECURSION_TIME
-from structcast.core.exceptions import InstantiationError, SpecError
+from structcast.core.exceptions import InstantiationError
 from structcast.core.instantiator import (
     AddressPattern,
     AttributePattern,
@@ -88,7 +88,7 @@ class TestPatternSchemas:
 
     def test_call_pattern_invalid_string(self) -> None:
         """Test CallPattern rejects invalid string."""
-        with pytest.raises(SpecError, match="Invalid call pattern: invalid"):
+        with pytest.raises(ValidationError, match="Invalid call pattern: invalid"):
             CallPattern.model_validate("invalid")
 
     def test_bind_pattern_valid(self) -> None:
@@ -102,11 +102,15 @@ class TestPatternSchemas:
 
     def test_object_pattern_valid(self) -> None:
         """Test ObjectPattern with valid object."""
-        assert len(ObjectPattern.model_validate({"_obj_": [{"_addr_": "list"}]}).object) == 1
+        assert ObjectPattern.model_validate({"_obj_": [{"_addr_": "list"}]}).patterns == (
+            AddressPattern.model_validate({"_addr_": "list"}),
+        )
 
     def test_object_pattern_tuple_format(self) -> None:
         """Test ObjectPattern with tuple format."""
-        assert len(ObjectPattern.model_validate(["_obj_", {"_addr_": "list"}]).object) == 1
+        assert ObjectPattern.model_validate(["_obj_", {"_addr_": "list"}]).patterns == (
+            AddressPattern.model_validate({"_addr_": "list"}),
+        )
 
     def test_object_pattern_empty_object(self) -> None:
         """Test ObjectPattern rejects empty object."""
@@ -256,9 +260,9 @@ class TestPatternBuild:
         assert result.runs[0] == {}
 
     def test_object_pattern_build_invalid_content(self) -> None:
-        """Test ObjectPattern.build fails with invalid content."""
-        with pytest.raises(SpecError, match="Failed to validate"):
-            ObjectPattern.model_validate({"_obj_": [{"invalid": "pattern"}]}).build()
+        """Reject invalid steps before building the chain."""
+        with pytest.raises(ValidationError, match="extra_forbidden"):
+            ObjectPattern.model_validate({"_obj_": [{"invalid": "pattern"}]})
 
     def test_pattern_result_immutability(self) -> None:
         """Test that PatternResult preserves previous state."""
@@ -287,7 +291,7 @@ class TestPatternBuild:
 
     def test_address_pattern_tuple_format_validation_error(self) -> None:
         """Test AddressPattern tuple format with invalid data."""
-        with pytest.raises(SpecError, match="Invalid AddressPattern format"):
+        with pytest.raises(ValidationError, match="path_not_file"):
             AddressPattern.model_validate(["_addr_", 123, "not_a_path"])
 
     def test_address_pattern_early_return(self) -> None:
@@ -334,7 +338,7 @@ class TestPatternBuild:
                 patterns=[AddressPattern.model_validate({"_addr_": "list"})],
                 runs=[list, dict],  # Multiple runs
                 depth=0,
-                start=time.time(),
+                deadline=time.monotonic() + MAX_RECURSION_TIME,
             )
             with pytest.raises(InstantiationError, match="did not result in a single object"):
                 ObjectPattern.model_validate({"_obj_": [{"_addr_": "list"}]}).build()
@@ -497,7 +501,7 @@ class TestAttributeAccessAndPatternEdgeCases:
         """Test that validate_pattern_result raises error when time exceeded."""
         pattern = AddressPattern.model_validate({"_addr_": "dict"})
         with pytest.raises(InstantiationError, match="Maximum recursion time exceeded"):
-            pattern.build(PatternResult(runs=[list], depth=0, start=time.time() - MAX_RECURSION_TIME - 1))
+            pattern.build(PatternResult(runs=[list], depth=0, deadline=time.monotonic() - 1))
 
     def test_call_pattern_validate_list_tuple_format(self) -> None:
         """Test CallPattern tuple/list shorthand conversion."""
@@ -547,7 +551,7 @@ class TestRecursionDepthProtection:
         config: dict[str, Any] = {"_obj_": ["int"]}
         for _ in range(MAX_RECURSION_DEPTH):  # Exceed MAX_RECURSION_DEPTH (100)
             config = {"_obj_": [{"_addr_": "dict"}, {"_call_": {"value": config}}]}
-        with pytest.raises(InstantiationError, match="Maximum recursion depth exceeded"):
+        with pytest.raises(ValidationError, match="Maximum recursion depth exceeded"):
             instantiate(config)
 
     def test_recursive_dict_structure(self) -> None:
@@ -557,7 +561,7 @@ class TestRecursionDepthProtection:
         for i in range(MAX_RECURSION_DEPTH):
             config = {"_obj_": [{"_addr_": "dict"}, {"_call_": {f"level_{i}": config}}]}
         # This should trigger depth protection
-        with pytest.raises(InstantiationError, match="Maximum recursion depth exceeded"):
+        with pytest.raises(ValidationError, match="Maximum recursion depth exceeded"):
             instantiate(config)
 
     def test_recursive_list_structure(self) -> None:
@@ -618,7 +622,7 @@ class TestAttributeValidationImprovements:
 
 
 class MockTime:
-    """Mock time.time to simulate elapsed time."""
+    """Mock time.monotonic to simulate elapsed time."""
 
     def __init__(self, times: int, original_time: Callable[[], float]) -> None:
         """Initialize the mock time."""
@@ -632,7 +636,7 @@ class MockTime:
         if self.calls < self.times:
             return self.original_time()
         else:
-            return self.original_time() + 31  # Exceed MAX_INSTANTIATION_TIME (30s)
+            return self.original_time() + MAX_RECURSION_TIME + 1
 
 
 class TestTimeoutProtection:
@@ -641,13 +645,13 @@ class TestTimeoutProtection:
     def test_instantiate_respects_timeout(self) -> None:
         """Test that instantiate enforces timeout limit."""
         # Create a configuration that will take longer than allowed by mocking time to simulate elapsed time
-        with patch.dict(instantiate.__globals__, {"time": MockTime(2, time.time)}):
+        with patch.dict(instantiate.__globals__, {"monotonic": MockTime(2, time.monotonic)}):
             with pytest.raises(InstantiationError, match="Maximum recursion time exceeded"):
                 instantiate({"a": 1, "b": 2, "c": 3})
 
     def test_instantiate_timeout_propagates_through_nested_calls(self) -> None:
         """Test that timeout is checked in nested instantiation."""
-        with patch.dict(instantiate.__globals__, {"time": MockTime(3, time.time)}):
+        with patch.dict(instantiate.__globals__, {"monotonic": MockTime(3, time.monotonic)}):
             with pytest.raises(InstantiationError, match="Maximum recursion time exceeded"):
                 instantiate({"outer": {"inner": {"deep": {"value": 42}}}})
 
@@ -697,14 +701,14 @@ class TestCustomPatternRegistration:
 
             def build(self, result: Optional[PatternResult] = None) -> PatternResult:
                 """Build the pattern by multiplying the last result."""
-                res_t, ptns, runs, depth, start = validate_pattern_result(result)
+                res_t, ptns, runs, depth, deadline = validate_pattern_result(result)
                 if not runs:
                     raise InstantiationError("No value to multiply.")
                 runs, last = runs[:-1], runs[-1]
                 if not isinstance(last, (int, float)):
                     raise InstantiationError(f"Cannot multiply non-numeric type: {type(last).__name__}")
                 new_value = last * self.factor
-                return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, start=start)
+                return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, deadline=deadline)
 
         # Use monkeypatch to set a clean _patterns list for this test
         test_patterns: list[type[BasePattern]] = []
@@ -737,14 +741,14 @@ class TestCustomPatternRegistration:
 
             def build(self, result: Optional[PatternResult] = None) -> PatternResult:
                 """Build the pattern by adding prefix to the last result."""
-                res_t, ptns, runs, depth, start = validate_pattern_result(result)
+                res_t, ptns, runs, depth, deadline = validate_pattern_result(result)
                 if not runs:
                     raise InstantiationError("No value to prefix.")
                 runs, last = runs[:-1], runs[-1]
                 if not isinstance(last, str):
                     raise InstantiationError(f"Cannot prefix non-string type: {type(last).__name__}")
                 new_value = self.prefix + last
-                return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, start=start)
+                return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, deadline=deadline)
 
         # Use monkeypatch to set a clean _patterns list for this test
         test_patterns: list[type[BasePattern]] = []
@@ -782,7 +786,7 @@ class TestCustomPatternRegistration:
             check_type: str = Field(alias="_checktype_")
 
             def build(self, result: Optional[PatternResult] = None) -> PatternResult:
-                res_t, ptns, runs, depth, start = validate_pattern_result(result)
+                res_t, ptns, runs, depth, deadline = validate_pattern_result(result)
                 if not runs:
                     raise InstantiationError("No value to check.")
                 runs, last = runs[:-1], runs[-1]
@@ -791,7 +795,7 @@ class TestCustomPatternRegistration:
                     raise InstantiationError(
                         f"Type check failed: expected {self.check_type}, got {type(last).__name__}"
                     )
-                return res_t(patterns=ptns + [self], runs=runs + [last], depth=depth, start=start)
+                return res_t(patterns=ptns + [self], runs=runs + [last], depth=depth, deadline=deadline)
 
         # Use monkeypatch to set a clean _patterns list for this test
         test_patterns: list[type[BasePattern]] = []

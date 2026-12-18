@@ -450,7 +450,7 @@ class TestExtendStructure:
         def mock_time() -> float:
             return next(values)
 
-        with patch.dict(extend_structure.__globals__, {"time": mock_time}):
+        with patch.dict(extend_structure.__globals__, {"monotonic": mock_time}):
             data = {"nested": {"key": "value"}}
             with pytest.raises(InstantiationError, match="Maximum recursion time exceeded"):
                 extend_structure(data)

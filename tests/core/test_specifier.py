@@ -442,7 +442,8 @@ class TestObjectSpec:
         """Test ObjectSpec initialization with simple pattern."""
         spec = ObjectSpec.model_validate({"_obj_": [{"_addr_": "list"}]})
         assert isinstance(spec.pattern, ObjectPattern)
-        assert len(spec.pattern.object) == 1
+        assert len(spec.pattern.patterns) == 1
+        assert spec.pattern.patterns[0].model_dump() == ["_addr_", "list"]
 
     def test_objectspec_initialization_from_objectpattern(self) -> None:
         """Test ObjectSpec initialization from ObjectPattern."""
@@ -513,7 +514,7 @@ class TestObjectSpec:
 
     def test_objectspec_validation_error_invalid_pattern(self) -> None:
         """Test ObjectSpec raises error for invalid pattern content."""
-        with pytest.raises(SpecError):
+        with pytest.raises(ValidationError, match="extra_forbidden"):
             ObjectSpec.model_validate({"_obj_": [{"invalid": "pattern"}]})
 
     def test_objectspec_construct_idempotent(self) -> None:
@@ -749,7 +750,7 @@ class TestFlexSpec:
         """Test FlexSpec private fallback branches for unsupported structures and deferred constructors."""
         caplog.set_level("DEBUG", logger="structcast.core.specifier")
         weird: Any = object()
-        flex = FlexSpec.model_construct(structure=weird, pipe=[])
+        flex = FlexSpec.model_construct(structure=weird)
         assert flex.spec is weird
         assert flex.placeholder_depth == 0
         with pytest.raises(AttributeError, match="_constructor"):
@@ -1100,18 +1101,24 @@ class TestWithPipe:
     def test_withpipe_pipe_dispatch(self) -> None:
         """Test WithPipe normalizes every accepted pipe form and rejects the rest.
 
-        The pipe field accepts a single pattern or a list of patterns; callers rely on `pipe` always being a
-        list whose length matches how many patterns were given, so this pins which inputs collapse to one
-        element, which stay multi-element, and which are refused altogether.
+        The validated tuple preserves step order and serializes a single pattern without an outer list.
         """
         single: dict[str, Any] = {"_obj_": [{"_addr_": "int"}]}
         instance = ObjectPattern.model_validate(single)
-        for raw, count in ((None, 0), ([], 0), (single, 1), (["_obj_", {"_addr_": "int"}], 1), (instance, 1)):
-            assert [p.object for p in WithPipe.model_validate({"_pipe_": raw}).pipe] == [[{"_addr_": "int"}]] * count
-        for raw_list, count in (([instance], 1), ([single, single], 2)):
-            assert [p.object for p in WithPipe.model_validate({"_pipe_": raw_list}).pipe] == [
-                [{"_addr_": "int"}]
-            ] * count
+        other = ObjectPattern.model_validate({"_obj_": [{"_addr_": "str"}]})
+        for raw, expected in (
+            (None, ()),
+            ([], ()),
+            (single, (instance,)),
+            (["_obj_", {"_addr_": "int"}], (instance,)),
+            (instance, (instance,)),
+            ([instance], (instance,)),
+            ([single, other], (instance, other)),
+        ):
+            model = WithPipe.model_validate({"_pipe_": raw})
+            assert model.pipe == expected
+            serialized = [step.model_dump() for step in expected]
+            assert model.model_dump()["_pipe_"] == (serialized[0] if len(serialized) == 1 else serialized)
         for invalid in ("nope", 5, {"x": 1}):
             with pytest.raises(ValidationError):
                 WithPipe.model_validate({"_pipe_": invalid})
