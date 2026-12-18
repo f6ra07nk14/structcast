@@ -1,12 +1,11 @@
 """Jinja template support for StructCast."""
 
 from collections.abc import Mapping, Sequence
-from copy import copy
 from dataclasses import field
-from functools import cached_property, reduce
+from functools import reduce
 from logging import getLogger
 from operator import or_
-from time import time
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 from jinja2 import Environment, StrictUndefined, Template, Undefined
@@ -15,6 +14,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import Field, model_validator
 from typing_extensions import Self
 
+from structcast.core._traversal import object_candidate, rebuild_mapping
 from structcast.core.base import WithExtra
 from structcast.core.constants import MAX_RECURSION_DEPTH, MAX_RECURSION_TIME
 from structcast.core.exceptions import InstantiationError, SpecError, StructuredExtensionError
@@ -130,8 +130,6 @@ ALIAS_JINJA_PIPE = "_jinja_pipe_"
 ALIAS_JINJA_YAML = "_jinja_yaml_"
 ALIAS_JINJA_JSON = "_jinja_json_"
 ALIAS_ALL = [ALIAS_JINJA, ALIAS_JINJA_GROUP, ALIAS_JINJA_JSON, ALIAS_JINJA_PIPE, ALIAS_JINJA_YAML]
-_YAML_LOAD_PATTERN = ["_obj_", {"_addr_": "structcast.utils.base.load_yaml_from_string"}]
-_JSON_LOAD_PATTERN = ["_obj_", {"_addr_": "json.loads"}]
 
 
 class JinjaTemplate(WithPipe):
@@ -140,8 +138,8 @@ class JinjaTemplate(WithPipe):
     source: str = Field("", alias=ALIAS_JINJA)
     """The Jinja template source."""
 
-    pipe: list[ObjectPattern] = Field(default_factory=list, alias=ALIAS_JINJA_PIPE)
-    """List of casting patterns to apply after construction."""
+    pipe: tuple[ObjectPattern, ...] = Field((), alias=ALIAS_JINJA_PIPE)
+    """Tuple of casting patterns to apply after construction."""
 
     @model_validator(mode="before")
     @classmethod
@@ -162,26 +160,78 @@ class JinjaTemplate(WithPipe):
         _ = self._template_and_variables  # Ensure the template is valid and cache the compiled template and variables.
         return self
 
-    @cached_property
-    def _template_and_variables(self) -> tuple[Template, set[str]]:
-        """Compile the Jinja template."""
-        env = get_environment()
-        gram = env.parse(self.source)
-        return env.from_string(gram), find_undeclared_variables(gram)
+    @property
+    def _template_and_variables(self) -> tuple[str, Template, frozenset[str]]:
+        source = self.source
+        cached: Optional[tuple[str, Template, frozenset[str]]] = self.__dict__.get("_compiled")
+        if cached is None or cached[0] != source:
+            env = get_environment()
+            gram = env.parse(source)
+            cached = source, env.from_string(gram), frozenset(find_undeclared_variables(gram))
+            self.__dict__["_compiled"] = cached
+        return cached
+
+    def __deepcopy__(self, memo: Optional[dict[int, Any]] = None) -> Self:
+        """Share compiled Jinja state while copying the remaining model data."""
+        if memo is None:
+            memo = {}
+        if (cached := self.__dict__.get("_compiled")) is not None:
+            template = cached[1]
+            memo[id(template)] = template
+            memo[id(template.environment)] = template.environment
+        return super().__deepcopy__(memo)
 
     @property
     def template(self) -> Template:
         """Get the compiled Jinja template."""
-        return self._template_and_variables[0]
+        return self._template_and_variables[1]
 
     @property
-    def variables(self) -> set[str]:
+    def variables(self) -> frozenset[str]:
         """Get the undeclared variables in the Jinja template."""
-        return self._template_and_variables[1]
+        return self._template_and_variables[2]
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Render the Jinja template with the given context."""
         return self.casting(self.template.render(*args, **kwargs))
+
+
+def _is_loader(pipe: Any, address: str) -> bool:
+    if isinstance(pipe, (list, tuple)) and len(pipe) == 1:
+        pipe = pipe[0]
+    if isinstance(pipe, ObjectPattern):
+        pipe = pipe.model_dump()
+    if not object_candidate(pipe):
+        return False
+    if isinstance(pipe, Mapping):
+        if len(pipe) != 1:
+            return False
+        steps = pipe["_obj_"]
+    else:
+        steps = pipe[1:]
+    if not isinstance(steps, (list, tuple)) or len(steps) != 1:
+        return False
+    step = steps[0]
+    return step in ({"_addr_": address}, ["_addr_", address], ("_addr_", address))
+
+
+def _loader_input(cls: type[JinjaTemplate], raw: Any, alias: str, address: str) -> Any:
+    if isinstance(raw, cls):
+        return raw
+    if isinstance(raw, (list, tuple)) and raw and raw[0] in (alias, ALIAS_JINJA):
+        if len(raw) not in (2, 3):
+            kind = "YAML" if alias == ALIAS_JINJA_YAML else "JSON"
+            raise SpecError(f"Invalid Jinja {kind} template format: {raw}")
+        raw = {ALIAS_JINJA: raw[1]} if len(raw) == 2 else {ALIAS_JINJA: raw[1], ALIAS_JINJA_PIPE: raw[2]}
+    if isinstance(raw, Mapping):
+        values = dict(raw)
+        if alias in values:
+            values[ALIAS_JINJA] = values.pop(alias)
+        if ALIAS_JINJA_PIPE in values and not _is_loader(values[ALIAS_JINJA_PIPE], address):
+            logger.warning(f"Ignoring custom pipe in {cls.__name__}: {values[ALIAS_JINJA_PIPE]}")
+        values[ALIAS_JINJA_PIPE] = ["_obj_", {"_addr_": address}]
+        return values
+    return raw
 
 
 class JinjaYamlTemplate(JinjaTemplate):
@@ -190,24 +240,7 @@ class JinjaYamlTemplate(JinjaTemplate):
     @model_validator(mode="before")
     @classmethod
     def _validate_raw_with_yaml(cls, raw: Any) -> Any:
-        if isinstance(raw, JinjaYamlTemplate):
-            return raw
-        if isinstance(raw, (list, tuple)) and raw and raw[0] in {ALIAS_JINJA_YAML, ALIAS_JINJA}:
-            if len(raw) == 2:
-                raw = {ALIAS_JINJA: raw[1]}
-            elif len(raw) == 3:
-                logger.warning(f"Ignoring custom pipe in JinjaYamlTemplate: {raw[2]}")
-                raw = {ALIAS_JINJA: raw[1]}
-            else:
-                raise SpecError(f"Invalid Jinja YAML template format: {raw}")
-        if isinstance(raw, (dict, Mapping)):
-            raw = copy(raw)  # Avoid mutating the original mapping
-            if ALIAS_JINJA_YAML in raw:
-                raw[ALIAS_JINJA] = raw.pop(ALIAS_JINJA_YAML)
-            if ALIAS_JINJA_PIPE in raw and raw[ALIAS_JINJA_PIPE] != _YAML_LOAD_PATTERN:
-                logger.warning(f"Ignoring custom pipe in JinjaYamlTemplate: {raw[ALIAS_JINJA_PIPE]}")
-            raw[ALIAS_JINJA_PIPE] = _YAML_LOAD_PATTERN
-        return raw
+        return _loader_input(cls, raw, ALIAS_JINJA_YAML, "structcast.utils.base.load_yaml_from_string")
 
 
 class JinjaJsonTemplate(JinjaTemplate):
@@ -216,24 +249,7 @@ class JinjaJsonTemplate(JinjaTemplate):
     @model_validator(mode="before")
     @classmethod
     def _validate_raw_with_json(cls, raw: Any) -> Any:
-        if isinstance(raw, JinjaJsonTemplate):
-            return raw
-        if isinstance(raw, (list, tuple)) and raw and raw[0] in {ALIAS_JINJA_JSON, ALIAS_JINJA}:
-            if len(raw) == 2:
-                raw = {ALIAS_JINJA: raw[1]}
-            elif len(raw) == 3:
-                logger.warning(f"Ignoring custom pipe in JinjaJsonTemplate: {raw[2]}")
-                raw = {ALIAS_JINJA: raw[1]}
-            else:
-                raise SpecError(f"Invalid Jinja JSON template format: {raw}")
-        if isinstance(raw, (dict, Mapping)):
-            raw = copy(raw)  # Avoid mutating the original mapping
-            if ALIAS_JINJA_JSON in raw:
-                raw[ALIAS_JINJA] = raw.pop(ALIAS_JINJA_JSON)
-            if ALIAS_JINJA_PIPE in raw and raw[ALIAS_JINJA_PIPE] != _JSON_LOAD_PATTERN:
-                logger.warning(f"Ignoring custom pipe in JinjaJsonTemplate: {raw[ALIAS_JINJA_PIPE]}")
-            raw[ALIAS_JINJA_PIPE] = _JSON_LOAD_PATTERN
-        return raw
+        return _loader_input(cls, raw, ALIAS_JINJA_JSON, "json.loads")
 
 
 class Parameters(WithExtra):
@@ -258,7 +274,7 @@ class Parameters(WithExtra):
             raise ValueError(f'Duplicate keys found in both "default" and "shared" parameters: {duplicate_keys}')
         return self
 
-    @cached_property
+    @property
     def template_kwargs(self) -> dict[str, dict[str, Any]]:
         """Get the template keyword arguments for formatting."""
         res = {k: {**v, **self.shared} for k, v in self.model_extra.items()}
@@ -275,13 +291,19 @@ class Parameters(WithExtra):
         Returns:
             A new `Parameters` instance with the merged template keyword arguments.
         """
-
-        def _get(group: dict[str, dict[str, Any]], name: str) -> dict[str, Any]:
-            return group.get(name, None) or {}
-
-        other = (other if isinstance(other, Parameters) else type(self).model_validate(other)).template_kwargs
-        owner = self.template_kwargs
-        return type(self).model_validate({k: {**_get(owner, k), **_get(other, k)} for k in set(owner) | set(other)})
+        if not isinstance(other, Parameters):
+            other = type(self).model_validate(other)
+        groups = {
+            name: {**self.model_extra.get(name, {}), **other.model_extra.get(name, {})}
+            for name in self.model_extra.keys() | other.model_extra.keys()
+        }
+        return type(self).model_validate(
+            {
+                "_shared_": {**self.shared, **other.shared},
+                "_default_": {**self.default, **other.default},
+                **groups,
+            }
+        )
 
     def __or__(self, other: Optional[Union[dict[str, dict[str, Any]], "Parameters"]]) -> "Parameters":
         """Merge the given template keyword arguments with the parameters using the `|` operator.
@@ -370,8 +392,7 @@ def _resolve_jinja_pattern_in_seq(
         if sub_raw:
             if not isinstance(part, Mapping):
                 raise StructuredExtensionError(f"Jinja template did not produce a mapping: {part}")
-            tmp_d = {**sub_raw, **part}
-            result.append(tmp_d if (cls := type(sub_raw)) is dict else cls(**tmp_d))
+            result.append(rebuild_mapping(item, {**sub_raw, **part}))
         elif isinstance(part, (list, tuple)):
             result.extend(part)
         else:
@@ -385,7 +406,7 @@ def extend_structure(
     template_kwargs: Optional[Union[dict[str, dict[str, Any]], Parameters]] = None,
     default: str = "default",
     __depth__: int = 0,
-    __start__: Optional[float] = None,
+    __deadline__: Optional[float] = None,
 ) -> Any:
     """Recursively extend a data structure by resolving Jinja templates.
 
@@ -403,30 +424,38 @@ def extend_structure(
         StructuredExtensionError: If a Jinja template produces an invalid structure.
         SpecError: If there is an error in the Jinja template specification.
     """
-    if __start__ is None:
-        __start__ = time()
+    deadline = monotonic() + MAX_RECURSION_TIME if __deadline__ is None else __deadline__
     if isinstance(template_kwargs, Parameters):
         t_kw = template_kwargs.template_kwargs
     else:
         t_kw = Parameters.create(template_kwargs).template_kwargs
 
+    def _check_deadline() -> None:
+        if monotonic() > deadline:
+            raise InstantiationError(f"Maximum recursion time exceeded: {MAX_RECURSION_TIME} seconds")
+
     def _extend(raw: Any, dep: int) -> Any:
         if dep >= MAX_RECURSION_DEPTH:
             raise InstantiationError(f"Maximum recursion depth exceeded: {MAX_RECURSION_DEPTH}")
-        if (time() - __start__) > MAX_RECURSION_TIME:
-            raise InstantiationError(f"Maximum recursion time exceeded: {MAX_RECURSION_TIME} seconds")
+        _check_deadline()
         dep += 1
         if isinstance(raw, Mapping):
             resolved, tmp_d = _resolve_jinja_pattern_in_mapping(raw, template_kwargs=t_kw, default=default)
-            tmp_d = _extend(tmp_d, dep) if resolved else {k: _extend(v, dep) for k, v in tmp_d.items()}
-            return tmp_d if (cls := type(raw)) is dict else cls(**tmp_d)
+            if not resolved:
+                return rebuild_mapping(raw, {k: _extend(v, dep) for k, v in tmp_d.items()})
+            result = _extend(tmp_d, dep)
+            if not isinstance(result, Mapping):
+                return result
+            return rebuild_mapping(raw, result if isinstance(result, dict) else dict(result))
         if not isinstance(raw, str) and isinstance(raw, (list, tuple, Sequence)):
             resolved, tmp_l = _resolve_jinja_pattern_in_seq(raw, template_kwargs=t_kw, default=default)
             seq_cls: type[Any] = type(raw)
             return seq_cls(_extend(tmp_l, dep) if resolved else [_extend(v, dep) for v in tmp_l])
         return raw
 
-    return _extend(data, __depth__)
+    result = _extend(data, __depth__)
+    _check_deadline()
+    return result
 
 
 __all__ = [
