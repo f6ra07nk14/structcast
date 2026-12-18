@@ -424,7 +424,6 @@ def __load_module(module_name: str, module_file: Path) -> ModuleType:
         ImportError: If the module cannot be loaded.
         SecurityError: If the module file is not a .py file.
     """
-    # Only allow .py files
     if module_file.suffix != ".py":
         raise SecurityError(f"Module file must be a .py file, got: {module_file.suffix}")
     module_spec = spec_from_file_location(module_name, module_file)
@@ -469,9 +468,9 @@ def import_from_address(
     it defaults to the `default_module` provided. If `module_file` is provided,
     the module will be loaded from the specified file.
 
-    Security: addresses come from configuration, which is trusted input, so the module path is only checked
-    for a valid format and dangerous dunders. The target is an attribute access on the imported module and is
-    validated accordingly. Use configure_security() to customize the security settings.
+    Use trusted addresses only. Importing a module executes its top-level code. Module names must contain
+    valid identifiers and exclude blocked dunders. The target also undergoes attribute checks configured
+    by configure_security().
 
     Args:
         address (str): The address of the class or function to import, in the form of "module.class" or "class".
@@ -524,15 +523,15 @@ def import_from_address(
 
 
 def load_yaml(yaml_file: PathLike, *, instance: Optional[YAML] = None) -> Any:
-    """Load a yaml file.
+    """Load a YAML file.
 
     Args:
-        yaml_file (PathLike): Path to the yaml file.
+        yaml_file (PathLike): Path to the YAML file.
         instance (YAML | None): Optional YAML instance to use for loading.
             If None, a default safe YAML instance is used.
 
     Returns:
-        Any: The loaded data from the yaml file.
+        Any: The loaded data from the YAML file.
     """
     yaml_file = find_path(yaml_file)
     with open(yaml_file, encoding="utf-8") as fin:
@@ -540,29 +539,30 @@ def load_yaml(yaml_file: PathLike, *, instance: Optional[YAML] = None) -> Any:
 
 
 def load_yaml_from_stream(stream: Union[str, IO], *, instance: Optional[YAML] = None) -> Any:
-    """Load a yaml string.
+    """Load a YAML document.
 
     Args:
-        stream (str | IO): The yaml string or file-like object to load.
+        stream (str | IO): The YAML string or file-like object to load.
         instance (YAML | None): Optional YAML instance to use for loading.
             If None, a default safe YAML instance is used.
 
     Returns:
-        Any: The loaded data from the yaml string.
+        Any: The loaded data from the YAML string.
     """
     with _yaml_operation(instance) as manager:
         return manager.load_constructor(None).instance.load(stream)
 
 
 def dump_yaml(data: Any, stream: Union[PathLike, IO], *, instance: Optional[YAML] = None) -> None:
-    """Dump data to a yaml file.
+    """Write YAML to a file or text stream.
 
-    An existing file is located like load_yaml locates it (searching registered directories for relative
-    paths) and overwritten; a path that does not exist yet is created as given.
+    Relative paths use the same search order as load_yaml(). A successful write atomically replaces
+    the resolved file or creates a new file at the given path. Streams receive output directly and
+    may contain partial output if serialization fails.
 
     Args:
         data (Any): The data to dump.
-        stream (Path | IO): The file path or file-like object to dump the yaml to.
+        stream (PathLike | IO): Destination path or writable text stream.
         instance (YAML | None): Optional YAML instance to use for dumping.
             If None, a default safe YAML instance is used.
     """
@@ -638,9 +638,7 @@ def check_elements(elements: Optional[Union[Sequence[T], T]]) -> list[T]: ...
 
 
 def check_elements(elements: Optional[Union[Sequence[T], set[T], T]]) -> list[T]:
-    """Check the elements.
-
-    Ensure that the elements are in the list format.
+    """Return a list of elements, treating None as empty and a string as one element.
 
     Examples:
 
@@ -671,7 +669,7 @@ def check_elements(elements: Optional[Union[Sequence[T], set[T], T]]) -> list[T]
 
 
 def unroll_call(value: Any, *, call: Callable[..., Any]) -> Any:
-    """Unroll the call if the value is a callable.
+    """Call the supplied function with arguments unpacked from value.
 
     If the value is a dict or a mapping, it will be unpacked as keyword arguments.
     If the value is a list or a tuple, it will be unpacked as positional arguments.
@@ -692,13 +690,13 @@ def unroll_call(value: Any, *, call: Callable[..., Any]) -> Any:
 
 
 def load_yaml_from_string(yaml_string: str) -> Any:
-    """Load a yaml string.
+    """Load a YAML document.
 
     Args:
-        yaml_string (str): The yaml string to load.
+        yaml_string (str): The YAML string to load.
 
     Returns:
-        Any: The loaded yaml data.
+        Any: The loaded YAML data.
     """
     try:
         return load_yaml_from_stream(yaml_string)
@@ -707,7 +705,7 @@ def load_yaml_from_string(yaml_string: str) -> Any:
 
 
 def dump_yaml_to_string(data: Any) -> str:
-    """Dump data to a yaml formatted string."""
+    """Serialize data as a YAML string."""
     str_io = StringIO()
     dump_yaml(data, str_io)
     value = str_io.getvalue()

@@ -1,9 +1,4 @@
-"""Utilities to import modules and classes.
-
-The implementation is based on the following:
-    - [lazy-imports](https://github.com/telekom/lazy-imports/tree/main).
-    - [optuna](https://github.com/optuna/optuna/tree/master)
-"""
+"""Expose selected module members, load modules on demand and defer optional import errors."""
 
 from importlib import import_module
 import sys
@@ -25,7 +20,7 @@ DEFAULT_ALLOWED_DUNDERS: frozenset[str] = frozenset(
         "__package__",
     }
 )
-"""Default dunder attributes to allow during instantiation."""
+"""Module metadata names exposed when present in the original namespace."""
 
 
 def get_default_dir(module_globals: dict[str, Any]) -> list[str]:
@@ -142,14 +137,7 @@ class LazySelectedImporter(ModuleType):
 
 
 class LazyModuleImporter(ModuleType):
-    """Module wrapper for lazy import.
-
-    This class wraps the specified modules and lazily imports them only when accessed.
-    Otherwise, `import optuna` is slowed down by importing all submodules and
-    dependencies even if not required.
-    Within this project's usage, importlib override this module's attribute on the first
-    access and the imported submodule is directly accessed from the second access.
-    """
+    """Import a module on the first missing attribute lookup and reuse its namespace on later lookups."""
 
     def __init__(self, module_name: str) -> None:
         """Initialize a lazy module importer."""
@@ -208,15 +196,12 @@ class _DeferredImportExceptionContextManager:
         """Exit the context manager."""
         if isinstance(exc_value, ImportError):
             message = (
-                f"Tried to import '{exc_value.name}' but failed. Please make sure that the package is "
-                f"installed correctly to use this feature. Actual error: {exc_value}."
+                f"Import failed for {exc_value.name!r}: {exc_value}"
+                if exc_value.name
+                else f"Import failed: {exc_value}"
             )
         elif isinstance(exc_value, SyntaxError):
-            message = (
-                f"Tried to import a package but failed due to a syntax error in {exc_value.filename}. "
-                f"Please make sure that the Python version is correct to use this feature. "
-                f"Actual error: {exc_value}."
-            )
+            message = f"Import failed with a syntax error: {exc_value}"
         else:
             return None
         self._deferred = (exc_value, message)
@@ -224,7 +209,7 @@ class _DeferredImportExceptionContextManager:
 
     @property
     def is_successful(self) -> bool:
-        """Return whether the context manager has caught any exceptions.
+        """Return whether the import completed without a deferred error.
 
         Returns:
             :obj:`True` if no exceptions are caught, :obj:`False` otherwise.
@@ -233,10 +218,10 @@ class _DeferredImportExceptionContextManager:
         return self._deferred is None
 
     def check(self) -> None:
-        """Check whether the context manger has caught any exceptions.
+        """Raise any deferred import or syntax error as an ImportError.
 
         Raises:
-            ImportError: If any exceptions are caught.
+            ImportError: If the context deferred an ImportError or SyntaxError.
         """
         if self._deferred is not None:
             exc_value, message = self._deferred

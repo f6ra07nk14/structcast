@@ -179,7 +179,7 @@ class SpecIntermediate:
             raw (str | int | float | bool | bytes | None): The raw specification input.
 
         Returns:
-            SpecIntermediate: A tuple containing the specification identifier and parameters.
+            SpecIntermediate: The specification identifier and its resolved value.
         """
         if not isinstance(raw, str):
             return cls(identifier=SPEC_CONSTANT, value=raw)
@@ -473,7 +473,7 @@ class WithPipe(Serializable):
     """Model wrapper that applies a pipe of casting functions after instantiation."""
 
     pipe: tuple[ObjectPattern, ...] = Field(default=(), alias=_ALIAS_PIPE)
-    """List of casting patterns to apply after construction."""
+    """Tuple of casting patterns applied in order after construction."""
 
     @field_validator("pipe", mode="before")
     @classmethod
@@ -489,7 +489,7 @@ class WithPipe(Serializable):
     @model_validator(mode="after")
     def _validate_casting(self) -> Self:
         """Validate the constructor."""
-        _ = self.casting  # Ensure casting are initialized and cached
+        _ = self.casting  # Build the pipe during validation to reject non-callable steps.
         return self
 
     @field_serializer("pipe", mode="wrap")
@@ -523,7 +523,7 @@ class _Spec(WithPipe, ABC):
     @model_validator(mode="after")
     def _validate_constructor(self) -> Self:
         """Validate the constructor."""
-        _ = self.spec  # Ensure spec are initialized and cached
+        _ = self.spec  # Resolve the source during validation.
         return self
 
     @property
@@ -638,7 +638,7 @@ class RawSpec(_Spec):
         return SpecIntermediate.convert_spec(self.raw)
 
     def _get_placeholder_depth(self) -> int:
-        """Implementation to get the maximum depth of placeholders in the specification."""
+        """Return the maximum placeholder depth in the specification."""
         count, spec = 0, self.spec
         while isinstance(spec, SpecIntermediate) and spec.identifier == SPEC_PLACEHOLDER:
             count += 1
@@ -732,8 +732,7 @@ class ObjectSpec(_Spec):
             spec=obj,
             total_depth=total_depth,
             casting=self.casting,
-            # ObjectSpec itself does not have placeholders, but its spec may contain placeholders,
-            # so self_depth is set to -1 to indicate that it should not be decremented for the ObjectSpec level.
+            # A negative depth skips conversion while the enclosing spec waits for more inputs.
             convert_spec=lambda _, s: s,
             self_depth=-1,
         )
@@ -803,7 +802,7 @@ class FlexSpec(_Spec):
         return _get(self.structure)
 
     def _get_placeholder_depth(self) -> int:
-        """Implementation to get the maximum depth of placeholders in the specification."""
+        """Return the maximum placeholder depth in the specification."""
 
         def _depth(structure: Any) -> int:
             if isinstance(structure, dict):

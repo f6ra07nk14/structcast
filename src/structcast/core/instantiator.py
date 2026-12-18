@@ -70,7 +70,7 @@ _patterns: list[type[BasePattern]] = []
 
 
 def register_pattern(ptn: type[BasePattern]) -> None:
-    """Register a pattern for instantiation."""
+    """Register a pattern after earlier custom patterns and before built-in patterns."""
     _patterns.append(ptn)
 
 
@@ -89,7 +89,6 @@ def validate_pattern_result(
     """
     if res is None:
         return PatternResult, [], [], 0, monotonic() + MAX_RECURSION_TIME
-    # Security check: enforce depth limit
     if res.depth >= MAX_RECURSION_DEPTH:
         raise InstantiationError(f"Maximum recursion depth exceeded: {MAX_RECURSION_DEPTH}")
     _check_deadline(res.deadline)
@@ -356,7 +355,7 @@ class ObjectPattern(BasePattern):
         ]
 
     def build(self, result: Optional[PatternResult] = None) -> PatternResult:
-        """Build the runnable from the pattern."""
+        """Run the pattern chain and append its single result to the outer results."""
         res_t, ptns, runs, depth, deadline = validate_pattern_result(result)
         chain_result = res_t(depth=depth + 1, deadline=deadline)
         for ptn in self.patterns:
@@ -380,7 +379,8 @@ def instantiate(cfg: Any, *, __depth__: int = 0, __deadline__: Optional[float] =
         Any: The instantiated object.
 
     Raises:
-        InstantiationError: If maximum recursion depth is exceeded or instantiation fails.
+        ValidationError: If an explicit object pattern is malformed.
+        InstantiationError: If traversal exceeds a depth or time limit or the chain cannot produce one result.
     """
     deadline = monotonic() + MAX_RECURSION_TIME if __deadline__ is None else __deadline__
 
@@ -388,7 +388,6 @@ def instantiate(cfg: Any, *, __depth__: int = 0, __deadline__: Optional[float] =
         if dep >= MAX_RECURSION_DEPTH:
             raise InstantiationError(f"Maximum recursion depth exceeded: {MAX_RECURSION_DEPTH}")
         _check_deadline(deadline)
-        # Security check: primitive types that are safe to return as-is
         if isinstance(raw, (int, float, bool, bytes, Path, type(None))):
             return raw
         if isinstance(raw, ObjectPattern) or object_candidate(raw):
@@ -401,7 +400,6 @@ def instantiate(cfg: Any, *, __depth__: int = 0, __deadline__: Optional[float] =
             return rebuild_mapping(raw, {k: _instantiate(v, dep) for k, v in raw.items()})
         if isinstance(raw, (list, tuple)):
             return type(raw)(_instantiate(v, dep) for v in raw)
-        # Log warning for unrecognized types
         logger.warning(f"Unrecognized configuration type ({type(raw).__name__}). Returning as is.")
         return raw
 

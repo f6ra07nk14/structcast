@@ -47,7 +47,7 @@ class JinjaSettings:
     """Whether to left-strip blocks in the Jinja template."""
 
     raise_error: bool = True
-    """Whether to raise an error on template rendering failure."""
+    """Rendering errors propagate regardless of this setting."""
 
     extensions: list[Union[str, type[Extension]]] = field(default_factory=lambda: ["jinja2.ext.loopcontrols"])
     """List of Jinja extensions to enable."""
@@ -61,7 +61,7 @@ _jinja_settings = JinjaSettings()
 
 
 def get_environment() -> Environment:
-    """Get the Jinja environment options."""
+    """Create a Jinja environment with the current settings and filters."""
     env = _jinja_settings.environment_type(
         undefined=_jinja_settings.undefined_type,
         trim_blocks=_jinja_settings.trim_blocks,
@@ -157,7 +157,7 @@ class JinjaTemplate(WithPipe):
     @model_validator(mode="after")
     def _validate_template(self) -> Self:
         """Validate the Jinja template."""
-        _ = self._template_and_variables  # Ensure the template is valid and cache the compiled template and variables.
+        _ = self._template_and_variables  # Compile during validation to surface syntax errors.
         return self
 
     @property
@@ -188,7 +188,7 @@ class JinjaTemplate(WithPipe):
 
     @property
     def variables(self) -> frozenset[str]:
-        """Get the undeclared variables in the Jinja template."""
+        """Return the frozen set of names the template reads from its context."""
         return self._template_and_variables[2]
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
