@@ -72,7 +72,7 @@ class CustomPattern(BasePattern):
     
     def build(self, result: Optional[PatternResult] = None) -> PatternResult:
         # 1. Validate and extract context (enforces security)
-        res_t, ptns, runs, depth, start = validate_pattern_result(result)
+        res_t, ptns, runs, depth, deadline = validate_pattern_result(result)
         
         # 2. Validate runs list
         if not runs:
@@ -85,7 +85,7 @@ class CustomPattern(BasePattern):
         new_value = process(last, self.param)
         
         # 5. Return new PatternResult
-        return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, start=start)
+        return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, deadline=deadline)
 
 # Register before use
 register_pattern(CustomPattern)
@@ -98,7 +98,7 @@ instantiate({"_obj_": [{"_addr_": "..."}, {"_custom_": "param"}]})
 
 1. **Inherit from `BasePattern`** — frozen, extra='forbid', serialize_by_alias config inherited
 2. **Use `Field(alias="_key_")`** — pattern keys must be aliases for Pydantic serialization
-3. **Call `validate_pattern_result(result)`** — extracts (result_type, patterns, runs, depth, start) and enforces recursion/timeout limits
+3. **Call `validate_pattern_result(result)`** — extracts (result_type, patterns, runs, depth, deadline) and enforces recursion/timeout limits
 4. **Manipulate `runs` list** — last element is current object, earlier elements are history
 5. **Return new `PatternResult`** — append self to `patterns`, append result to `runs`
 6. **Register with `register_pattern()`** — adds pattern class to `_patterns` list in `core/instantiator.py`
@@ -177,7 +177,7 @@ pytest                             # Tests + doctests + coverage (tests/ + src/s
 ruff check src tests               # Lint
 ruff format src tests              # Format
 mypy src && mypy tests             # Type check
-tox                                # Full matrix: Python 3.9–3.13 × Pydantic 2.11.x–2.12.x
+tox                                # Full matrix: Python 3.9–3.15 with selected Pydantic versions (see tox.ini)
 ```
 
 ## Code Conventions
@@ -186,7 +186,7 @@ tox                                # Full matrix: Python 3.9–3.13 × Pydantic 
 - **Pydantic v2 with aliases** — patterns use `Field(alias="_addr_")`, model config: `frozen=True, extra="forbid", serialize_by_alias=True`. Always construct via `model_validate()` in tests
 - **Google-style docstrings** — enforced by ruff rule `D` with `convention = "google"`
 - **Custom `@dataclass`** — always use `from structcast.utils.dataclasses import dataclass` (adds `kw_only=True, slots=True` on 3.10+)
-- **Recursion guards** — `__depth__` and `__start__` params on `instantiate()`, `convert_spec()`, `extend_structure()` are internal — never set from external code
+- **Recursion guards** — `__depth__` and `__deadline__` params on `instantiate()`, `convert_spec()`, `extend_structure()` are internal — never set from external code
 - **Test layout** — mirrors source: `tests/core/test_instantiator.py` ↔ `src/structcast/core/instantiator.py`
 - **Test isolation** — use `configure_security_context()` and `temporary_registered_dir()` from `tests/utils/__init__.py`
 - **Doctests are tests** — examples in docstrings run as part of pytest suite (`--doctest-modules`)

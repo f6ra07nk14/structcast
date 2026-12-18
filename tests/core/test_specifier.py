@@ -1,6 +1,6 @@
 """Tests for specifier module."""
 
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, Optional, Union
@@ -9,7 +9,7 @@ from pydantic import BaseModel, ValidationError
 import pytest
 
 from structcast.core.constants import SPEC_SOURCE
-from structcast.core.exceptions import SpecError
+from structcast.core.exceptions import InstantiationError, SpecError
 from structcast.core.instantiator import ObjectPattern
 from structcast.core.specifier import (
     SPEC_CONSTANT,
@@ -442,7 +442,8 @@ class TestObjectSpec:
         """Test ObjectSpec initialization with simple pattern."""
         spec = ObjectSpec.model_validate({"_obj_": [{"_addr_": "list"}]})
         assert isinstance(spec.pattern, ObjectPattern)
-        assert len(spec.pattern.object) == 1
+        assert len(spec.pattern.patterns) == 1
+        assert spec.pattern.patterns[0].model_dump() == ["_addr_", "list"]
 
     def test_objectspec_initialization_from_objectpattern(self) -> None:
         """Test ObjectSpec initialization from ObjectPattern."""
@@ -513,7 +514,7 @@ class TestObjectSpec:
 
     def test_objectspec_validation_error_invalid_pattern(self) -> None:
         """Test ObjectSpec raises error for invalid pattern content."""
-        with pytest.raises(SpecError):
+        with pytest.raises(ValidationError, match="extra_forbidden"):
             ObjectSpec.model_validate({"_obj_": [{"invalid": "pattern"}]})
 
     def test_objectspec_construct_idempotent(self) -> None:
@@ -749,7 +750,7 @@ class TestFlexSpec:
         """Test FlexSpec private fallback branches for unsupported structures and deferred constructors."""
         caplog.set_level("DEBUG", logger="structcast.core.specifier")
         weird: Any = object()
-        flex = FlexSpec.model_construct(structure=weird, pipe=[])
+        flex = FlexSpec.model_construct(structure=weird)
         assert flex.spec is weird
         assert flex.placeholder_depth == 0
         with pytest.raises(AttributeError, match="_constructor"):
@@ -1100,18 +1101,160 @@ class TestWithPipe:
     def test_withpipe_pipe_dispatch(self) -> None:
         """Test WithPipe normalizes every accepted pipe form and rejects the rest.
 
-        The pipe field accepts a single pattern or a list of patterns; callers rely on `pipe` always being a
-        list whose length matches how many patterns were given, so this pins which inputs collapse to one
-        element, which stay multi-element, and which are refused altogether.
+        The validated tuple preserves step order and serializes a single pattern without an outer list.
         """
         single: dict[str, Any] = {"_obj_": [{"_addr_": "int"}]}
         instance = ObjectPattern.model_validate(single)
-        for raw, count in ((None, 0), ([], 0), (single, 1), (["_obj_", {"_addr_": "int"}], 1), (instance, 1)):
-            assert [p.object for p in WithPipe.model_validate({"_pipe_": raw}).pipe] == [[{"_addr_": "int"}]] * count
-        for raw_list, count in (([instance], 1), ([single, single], 2)):
-            assert [p.object for p in WithPipe.model_validate({"_pipe_": raw_list}).pipe] == [
-                [{"_addr_": "int"}]
-            ] * count
+        other = ObjectPattern.model_validate({"_obj_": [{"_addr_": "str"}]})
+        for raw, expected in (
+            (None, ()),
+            ([], ()),
+            (single, (instance,)),
+            (["_obj_", {"_addr_": "int"}], (instance,)),
+            (instance, (instance,)),
+            ([instance], (instance,)),
+            ([single, other], (instance, other)),
+        ):
+            model = WithPipe.model_validate({"_pipe_": raw})
+            assert model.pipe == expected
+            serialized = [step.model_dump() for step in expected]
+            assert model.model_dump()["_pipe_"] == (serialized[0] if len(serialized) == 1 else serialized)
         for invalid in ("nope", 5, {"x": 1}):
             with pytest.raises(ValidationError):
                 WithPipe.model_validate({"_pipe_": invalid})
+
+
+def test_nested_source_named_obj_survives_deferred_round_trip() -> None:
+    """An escaped data key must never turn into an executable chain on reload."""
+    model = FlexSpec.model_validate([[{"_spec_": "_obj_"}, ["_addr_", "list"]], "placeholder: x"])
+    data = {"_obj_": 1, "_addr_": 2, "list": 3}
+    for spec in (model, FlexSpec.model_validate_json(model.model_dump_json())):
+        assert spec(data)({"x": 4}) == [[1, [2, 3]], 4]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_raw_options_survive_copy_and_serialization(enabled: bool) -> None:
+    """Explicit False also overrides the global setting."""
+    original = RawSpec.model_validate("a")
+    assert original.model_dump() == "a"
+    assert original.construct_kwargs["support_object_pattern"] is None
+    updated = original.model_copy(update={"raw": "b", "support_object_pattern": enabled})
+    assert updated({"a": 1, "b": 2}) == 2
+    assert updated.construct_kwargs["support_object_pattern"] is enabled
+    assert RawSpec.model_validate_json(updated.model_dump_json()).support_object_pattern is enabled
+    assert original({"a": 1}) == 1
+
+
+@pytest.mark.parametrize("deferred", [True, False])
+def test_flex_pipe_runs_once_after_skip(deferred: bool) -> None:
+    """The pow function needs both unskipped inputs and cannot be called again on the scalar result."""
+    model = FlexSpec.model_validate({"_spec_": ["skip:", "x", "y"], "_pipe_": ["_obj_", {"_addr_": "pow"}]})
+    assert model.placeholder_depth == 0
+    if deferred:
+        structure = FlexSpec.model_validate(["skip:", "placeholder: x", "y"]).structure
+        model = model.model_copy(update={"structure": structure})
+        assert model.placeholder_depth == 1
+        assert model({"y": 3})({"x": 2}) == 8
+    else:
+        assert model({"x": 2, "y": 3}) == 8
+
+
+def test_access_reads_once_and_copies_only_the_final_value() -> None:
+    """One descriptor read and one copy suffice even for a long path."""
+
+    class Leaf:
+        reads = 0
+        copies = 0
+
+        @property
+        def value(self) -> "Leaf":
+            self.reads += 1
+            return self
+
+        def __deepcopy__(self, memo: dict[int, Any]) -> "Leaf":
+            Leaf.copies += 1
+            return Leaf()
+
+    leaf = Leaf()
+    data: Any = leaf
+    for _ in range(1100):
+        data = [data]
+    result = access(data, (0,) * 1100 + ("value",), return_type=ReturnType.DEEP_COPY, support_attribute=True)
+    assert isinstance(result, Leaf)
+    assert result is not leaf
+    assert (leaf.reads, Leaf.copies) == (1, 1)
+    assert access(leaf, (), return_type=ReturnType.DEEP_COPY) is not leaf
+    assert Leaf.copies == 2
+
+
+@pytest.mark.parametrize("traverse", [convert_spec, lambda spec: construct({}, spec)])
+@pytest.mark.parametrize("depth", [99, 100, 101])
+def test_spec_traversal_depth_boundary(traverse: Any, depth: int) -> None:
+    """Depth counts container edges independently of source path length."""
+    value: Any = 1
+    for _ in range(depth):
+        value = [value]
+    if depth == 99:
+        assert traverse(value)
+    else:
+        with pytest.raises(SpecError, match="depth"):
+            traverse(value)
+
+
+def test_invalid_nested_pattern_never_becomes_data() -> None:
+    """An explicit chain with extra keys cannot fall through to a mapping."""
+    invalid = {"_obj_": [{"_addr_": "list"}], "extra": "path"}
+    with pytest.raises(ValidationError):
+        FlexSpec.model_validate({"nested": invalid})
+    with pytest.raises(ValidationError):
+        construct({}, invalid, support_object_pattern=True)
+    assert construct({}, invalid, support_object_pattern=False) == invalid
+
+
+def test_copy_rebuilds_only_replaced_pipe() -> None:
+    """A new validated tuple must not inherit the old callable."""
+    source = RawSpec.model_validate({"_spec_": "x", "_pipe_": ["_obj_", {"_addr_": "int"}]})
+    assert source({"x": "007"}) == 7
+    step = ObjectPattern.model_validate(["_obj_", {"_addr_": "len"}])
+    updated = source.model_copy(update={"pipe": (step,)})
+    assert updated({"x": "007"}) == 3
+    assert source({"x": "007"}) == 7
+    assert source.model_copy(update={"pipe": ()})({"x": "007"}) == "007"
+
+
+def test_construct_propagates_pattern_depth() -> None:
+    """A single step consumes one level beyond the surrounding mappings."""
+    value: Any = ["_obj_", {"_addr_": "list"}]
+    for _ in range(98):
+        value = {"child": value}
+    result = construct({}, value, support_object_pattern=True)
+    for _ in range(98):
+        result = result["child"]
+    assert result is list
+    with pytest.raises(InstantiationError, match="depth"):
+        construct({}, {"child": value}, support_object_pattern=True)
+
+
+def test_mapping_factory_and_numeric_keys_survive_both_traversals() -> None:
+    """Conversion and construction preserve dictionary behavior for missing keys."""
+    spec = convert_spec(defaultdict(list, {1: "x"}))
+    assert spec.default_factory is list
+    result = construct({"x": 42}, spec)
+    assert result[1] == 42
+    assert result[2] == []
+
+
+@pytest.mark.parametrize("traverse", [convert_spec, construct])
+def test_spec_deadline_is_checked_after_last_node(traverse: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful final operation may still have crossed the deadline."""
+    ticks = iter([0.0, 0.0, 31.0])
+    monkeypatch.setitem(traverse.__globals__, "monotonic", lambda: next(ticks))
+    with pytest.raises(SpecError, match="time exceeded"):
+        traverse(1) if traverse is convert_spec else traverse({}, 1)
+
+
+@pytest.mark.parametrize("invalid", [False, 0, "", {}])
+def test_nested_spec_does_not_reinterpret_invalid_pipe_as_data(invalid: Any) -> None:
+    """A nested wrapper remains a spec even if its pipe is malformed."""
+    with pytest.raises(ValidationError):
+        FlexSpec.model_validate({"_spec_": {"_spec_": "x", "_pipe_": invalid}})

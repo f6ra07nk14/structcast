@@ -1,22 +1,25 @@
 """Base utilities for StructCast: security settings, attribute validation, imports, path resolution and YAML I/O."""
 
-from collections.abc import Mapping, Sequence
-from copy import deepcopy
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import field
 from datetime import date, datetime
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 from io import StringIO
 from logging import getLogger
+import os
 from pathlib import Path
-from re import findall as re_findall, match as re_match
+import re
+from stat import S_IMODE, S_ISREG
+from threading import Lock
 from types import ModuleType
 from typing import IO, TYPE_CHECKING, Any, Callable, Optional, TypeVar, Union, cast, overload
+from uuid import uuid4
 
 from ruamel.yaml import YAML
 
 from structcast.utils.dataclasses import dataclass
-from structcast.utils.lazy_import import get_default_dir
 from structcast.utils.types import PathLike
 
 logger = getLogger(__name__)
@@ -57,7 +60,7 @@ DEFAULT_DANGEROUS_DUNDERS: set[str] = {
 class SecuritySettings:
     """Settings for security-related restrictions."""
 
-    dangerous_dunders: set[str] = field(default_factory=lambda: deepcopy(DEFAULT_DANGEROUS_DUNDERS))
+    dangerous_dunders: set[str] = field(default_factory=DEFAULT_DANGEROUS_DUNDERS.copy)
     """Set of dangerous dunder method names to block."""
 
     ascii_check: bool = True
@@ -106,7 +109,10 @@ class _YamlManager:
             def to_yaml_fn(representer: Any, data: Any) -> Any:
                 return representer.represent_yaml_object(tag, data, cls, flow_style=representer.default_flow_style)
 
-        self.instance.representer.add_representer(cls, to_yaml_fn)
+        representer = self.instance.representer
+        if "yaml_representers" not in vars(representer):
+            representer.yaml_representers = dict(representer.yaml_representers)
+        representer.yaml_representers.setdefault(cls, to_yaml_fn)
 
     def load_representer(self, instance: Optional[YAML], addresses: set[Union[str, type]]) -> "_YamlManager":
         """Reload the YAML representer if not already reloaded."""
@@ -133,7 +139,7 @@ class _YamlManager:
             # (usually SafeConstructor itself) and make every YAML(typ="safe") instance in the process resolve
             # "!<address>" tags through structcast. Shadow the class registry with a per-instance copy instead.
             constructor.yaml_multi_constructors = dict(constructor.yaml_multi_constructors)
-        constructor.yaml_multi_constructors["!"] = _construct_from_address
+        constructor.yaml_multi_constructors.setdefault("!", _construct_from_address)
         return self_
 
 
@@ -147,10 +153,30 @@ _yaml_manager = _YamlManager()
 """YAML manager instance."""
 
 
+_yaml_lock = Lock()
+
+
+@contextmanager
+def _yaml_operation(instance: Optional[YAML]) -> Iterator[_YamlManager]:
+    """Reuse the default manager only when no other operation is using it."""
+    if instance is not None:
+        yield _YamlManager(instance=instance)
+    elif not _yaml_lock.acquire(blocking=False):
+        yield _YamlManager()
+    else:
+        try:
+            yield _yaml_manager
+        except BaseException:
+            _yaml_manager.reset()
+            raise
+        finally:
+            _yaml_lock.release()
+
+
 def get_security_settings() -> SecuritySettings:
     """Get a copy of the current security settings."""
     return SecuritySettings(
-        dangerous_dunders=deepcopy(_security_settings.dangerous_dunders),
+        dangerous_dunders=_security_settings.dangerous_dunders.copy(),
         ascii_check=_security_settings.ascii_check,
         protected_member_check=_security_settings.protected_member_check,
         private_member_check=_security_settings.private_member_check,
@@ -186,7 +212,7 @@ def configure_security(
         if private_member_check is not None:
             kwargs["private_member_check"] = private_member_check
         settings = SecuritySettings(**kwargs)
-    _security_settings.dangerous_dunders = settings.dangerous_dunders
+    _security_settings.dangerous_dunders = settings.dangerous_dunders.copy()
     _security_settings.ascii_check = settings.ascii_check
     _security_settings.protected_member_check = settings.protected_member_check
     _security_settings.private_member_check = settings.private_member_check
@@ -259,19 +285,21 @@ __FIELD_PATTERN1 = r'(?:[^\f\n\r\t\v."\']+)'
 __FIELD_PATTERN2 = r'(?:"(?:\\"|\\\\|[^\f\n\r\t\v"\\])+")'
 __FIELD_PATTERN3 = r"(?:\'(?:\\\\|\\\'|[^\f\n\r\t\v\'\\])+\')"
 __FIELD_PATTERN = rf"(?:{__FIELD_PATTERN1}|{__FIELD_PATTERN2}|{__FIELD_PATTERN3})"
-__GROUP_FIELD = rf"({__FIELD_PATTERN1}|{__FIELD_PATTERN2}|{__FIELD_PATTERN3})"
-__FORMAT_PATTERN = rf"^{__FIELD_PATTERN}(?:\.{__FIELD_PATTERN})*$"
+__GROUP_FIELD = re.compile(__FIELD_PATTERN)
+__FORMAT_PATTERN = re.compile(rf"{__FIELD_PATTERN}(?:\.{__FIELD_PATTERN})*")
 
 
 def _to_index(value: str) -> Union[str, int]:
     """Convert a string value to an int or unescaped string."""
+    if value.isidentifier():
+        return value
     try:
         return int(value)
     except ValueError:
         if value[0] == '"':
-            return value.strip('"').replace('\\"', '"').replace("\\\\", "\\")
+            return value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
         if value[0] == "'":
-            return value.strip("'").replace("\\'", "'").replace("\\\\", "\\")
+            return value[1:-1].replace("\\'", "'").replace("\\\\", "\\")
     return value
 
 
@@ -315,8 +343,8 @@ def split_attribute(path: str) -> tuple[Union[str, int], ...]:
     Returns:
         tuple[Union[str, int], ...]: A tuple of the components of the attribute path.
     """
-    if re_match(__FORMAT_PATTERN, path):
-        return tuple(_to_index(p) for p in re_findall(__GROUP_FIELD, path))
+    if __FORMAT_PATTERN.fullmatch(path):
+        return tuple(_to_index(p) for p in __GROUP_FIELD.findall(path))
     raise ValueError(f"Invalid attribute path format: {path}")
 
 
@@ -372,10 +400,11 @@ def find_path(path: PathLike) -> Path:
     if not isinstance(path, Path):
         path = Path(path)
     candidate: Optional[Path] = resolve_path(path)
-    if not path.is_absolute():
-        allowed_directories = _allowed_directories.copy()
-        while candidate is None and allowed_directories:
-            candidate = resolve_path(allowed_directories.pop(0) / path)
+    if candidate is None and not path.is_absolute():
+        for directory in _allowed_directories.copy():
+            candidate = resolve_path(directory / path)
+            if candidate is not None:
+                break
     if candidate is None:
         raise FileNotFoundError(f"Path does not exist: {path}")
     return candidate
@@ -395,7 +424,6 @@ def __load_module(module_name: str, module_file: Path) -> ModuleType:
         ImportError: If the module cannot be loaded.
         SecurityError: If the module file is not a .py file.
     """
-    # Only allow .py files
     if module_file.suffix != ".py":
         raise SecurityError(f"Module file must be a .py file, got: {module_file.suffix}")
     module_spec = spec_from_file_location(module_name, module_file)
@@ -440,9 +468,9 @@ def import_from_address(
     it defaults to the `default_module` provided. If `module_file` is provided,
     the module will be loaded from the specified file.
 
-    Security: addresses come from configuration, which is trusted input, so the module path is only checked
-    for a valid format and dangerous dunders. The target is an attribute access on the imported module and is
-    validated accordingly. Use configure_security() to customize the security settings.
+    Use trusted addresses only. Importing a module executes its top-level code. Module names must contain
+    valid identifiers and exclude blocked dunders. The target also undergoes attribute checks configured
+    by configure_security().
 
     Args:
         address (str): The address of the class or function to import, in the form of "module.class" or "class".
@@ -488,21 +516,22 @@ def import_from_address(
         private_member_check=private_member_check,
         ascii_check=ascii_check,
     )
-    if hasattr(module, target):
+    try:
         return getattr(module, target)
-    raise ImportError(f'Target "{target}" not found in module "{module_name}".')
+    except AttributeError as exc:
+        raise ImportError(f'Target "{target}" not found in module "{module_name}".') from exc
 
 
 def load_yaml(yaml_file: PathLike, *, instance: Optional[YAML] = None) -> Any:
-    """Load a yaml file.
+    """Load a YAML file.
 
     Args:
-        yaml_file (PathLike): Path to the yaml file.
+        yaml_file (PathLike): Path to the YAML file.
         instance (YAML | None): Optional YAML instance to use for loading.
             If None, a default safe YAML instance is used.
 
     Returns:
-        Any: The loaded data from the yaml file.
+        Any: The loaded data from the YAML file.
     """
     yaml_file = find_path(yaml_file)
     with open(yaml_file, encoding="utf-8") as fin:
@@ -510,51 +539,82 @@ def load_yaml(yaml_file: PathLike, *, instance: Optional[YAML] = None) -> Any:
 
 
 def load_yaml_from_stream(stream: Union[str, IO], *, instance: Optional[YAML] = None) -> Any:
-    """Load a yaml string.
+    """Load a YAML document.
 
     Args:
-        stream (str | IO): The yaml string or file-like object to load.
+        stream (str | IO): The YAML string or file-like object to load.
         instance (YAML | None): Optional YAML instance to use for loading.
             If None, a default safe YAML instance is used.
 
     Returns:
-        Any: The loaded data from the yaml string.
+        Any: The loaded data from the YAML string.
     """
-    return _yaml_manager.load_constructor(instance).instance.load(stream)
+    with _yaml_operation(instance) as manager:
+        return manager.load_constructor(None).instance.load(stream)
 
 
 def dump_yaml(data: Any, stream: Union[PathLike, IO], *, instance: Optional[YAML] = None) -> None:
-    """Dump data to a yaml file.
+    """Write YAML to a file or text stream.
 
-    An existing file is located like load_yaml locates it (searching registered directories for relative
-    paths) and overwritten; a path that does not exist yet is created as given.
+    Relative paths use the same search order as load_yaml(). A successful write atomically replaces
+    the resolved file or creates a new file at the given path. Streams receive output directly and
+    may contain partial output if serialization fails.
 
     Args:
         data (Any): The data to dump.
-        stream (Path | IO): The file path or file-like object to dump the yaml to.
+        stream (PathLike | IO): Destination path or writable text stream.
         instance (YAML | None): Optional YAML instance to use for dumping.
             If None, a default safe YAML instance is used.
     """
+    visited: set[int] = set()
+    classes: set[Union[str, type]] = set()
 
-    def _find(obj: Any) -> set[Union[str, type]]:
+    def _find(obj: Any) -> None:
         if obj is None or isinstance(obj, (str, int, float, bool, bytes, date, datetime)):
-            return set()
-        if isinstance(obj, (dict, Mapping)):
-            return {a for v in obj.values() for a in _find(v)}
-        if isinstance(obj, (list, tuple, set, Sequence)):
-            return {a for v in obj for a in _find(v)}
-        return {type(obj)}
+            return
+        if id(obj) in visited:
+            return
+        visited.add(id(obj))
+        if isinstance(obj, Mapping):
+            for value in obj.values():
+                _find(value)
+        elif isinstance(obj, (Sequence, set)):
+            for value in obj:
+                _find(value)
+        else:
+            classes.add(type(obj))
 
-    inst = _yaml_manager.load_representer(instance, _find(data))
-    if isinstance(stream, (Path, str)):
+    with _yaml_operation(instance) as manager:
+        _find(data)
+        manager.load_representer(None, classes)
+        if not isinstance(stream, (str, os.PathLike)):
+            manager.instance.dump(data, stream)
+            return
+
+        path = Path(stream)
         try:
-            stream = find_path(stream)
+            destination = find_path(path)
         except FileNotFoundError:
-            pass  # new file: write where the caller said
-        with open(stream, "w", encoding="utf-8") as fout:
-            inst.instance.dump(data, fout)
-    else:
-        inst.instance.dump(data, stream)
+            destination = path.resolve()
+        try:
+            mode = destination.stat().st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and not S_ISREG(mode):
+            raise OSError(f"YAML destination must be a regular file: {destination}")
+
+        temporary = destination.with_name(f".{uuid4().hex}.tmp")
+        # Respect the umask for new files and keep replacements private until complete.
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if mode is None else 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fout:
+                manager.instance.dump(data, fout)
+            if mode is not None:
+                temporary.chmod(S_IMODE(mode))
+            os.replace(temporary, destination)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
 
 
 @overload
@@ -578,9 +638,7 @@ def check_elements(elements: Optional[Union[Sequence[T], T]]) -> list[T]: ...
 
 
 def check_elements(elements: Optional[Union[Sequence[T], set[T], T]]) -> list[T]:
-    """Check the elements.
-
-    Ensure that the elements are in the list format.
+    """Return a list of elements, treating None as empty and a string as one element.
 
     Examples:
 
@@ -611,7 +669,7 @@ def check_elements(elements: Optional[Union[Sequence[T], set[T], T]]) -> list[T]
 
 
 def unroll_call(value: Any, *, call: Callable[..., Any]) -> Any:
-    """Unroll the call if the value is a callable.
+    """Call the supplied function with arguments unpacked from value.
 
     If the value is a dict or a mapping, it will be unpacked as keyword arguments.
     If the value is a list or a tuple, it will be unpacked as positional arguments.
@@ -632,13 +690,13 @@ def unroll_call(value: Any, *, call: Callable[..., Any]) -> Any:
 
 
 def load_yaml_from_string(yaml_string: str) -> Any:
-    """Load a yaml string.
+    """Load a YAML document.
 
     Args:
-        yaml_string (str): The yaml string to load.
+        yaml_string (str): The YAML string to load.
 
     Returns:
-        Any: The loaded yaml data.
+        Any: The loaded YAML data.
     """
     try:
         return load_yaml_from_stream(yaml_string)
@@ -647,7 +705,7 @@ def load_yaml_from_string(yaml_string: str) -> Any:
 
 
 def dump_yaml_to_string(data: Any) -> str:
-    """Dump data to a yaml formatted string."""
+    """Serialize data as a YAML string."""
     str_io = StringIO()
     dump_yaml(data, str_io)
     value = str_io.getvalue()
@@ -666,7 +724,6 @@ __all__ = [
     "dump_yaml",
     "dump_yaml_to_string",
     "find_path",
-    "get_default_dir",
     "get_security_settings",
     "import_from_address",
     "load_yaml",

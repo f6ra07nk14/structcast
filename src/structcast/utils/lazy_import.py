@@ -1,27 +1,26 @@
-"""Utilities to import modules and classes.
-
-The implementation is based on the following:
-    - [lazy-imports](https://github.com/telekom/lazy-imports/tree/main).
-    - [optuna](https://github.com/optuna/optuna/tree/master)
-"""
+"""Expose selected module members, load modules on demand and defer optional import errors."""
 
 from importlib import import_module
+import sys
 from types import ModuleType, TracebackType
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, SupportsIndex, cast
 
-DEFAULT_ALLOWED_DUNDERS: set[str] = {
-    "__annotations__",
-    "__doc__",
-    "__name__",
-    "__file__",
-    "__path__",
-    "__version__",
-    "__all__",
-    "__spec__",
-    "__loader__",
-    "__package__",
-}
-"""Default dunder attributes to allow during instantiation."""
+DEFAULT_ALLOWED_DUNDERS: frozenset[str] = frozenset(
+    {
+        "__cached__",
+        "__annotations__",
+        "__doc__",
+        "__name__",
+        "__file__",
+        "__path__",
+        "__version__",
+        "__all__",
+        "__spec__",
+        "__loader__",
+        "__package__",
+    }
+)
+"""Module metadata names exposed when present in the original namespace."""
 
 
 def get_default_dir(module_globals: dict[str, Any]) -> list[str]:
@@ -32,98 +31,113 @@ def get_default_dir(module_globals: dict[str, Any]) -> list[str]:
     return res
 
 
-class LazySelectedImporter(ModuleType):
-    """Do lazy imports."""
+_READ_ONLY = frozenset({"__all__", "__class__", "__dict__", "_allowed", "_directory", "_sources"})
 
-    # Very heavily inspired by optuna.integration._IntegrationModule
-    # https://github.com/optuna/optuna/blob/master/optuna/integration/__init__.py
+
+def _lazy_sources(exports: tuple[str, ...], structure: dict[str, list[str]]) -> dict[str, tuple[str, bool]]:
+    sources: dict[str, tuple[str, bool]] = {}
+    public = set(exports)
+    for module, members in structure.items():
+        for name, is_member in [(module, False), *((member, True) for member in members)]:
+            source = (module, is_member)
+            if name in public and sources.setdefault(name, source) != source:
+                raise ImportError(f"Conflicting lazy sources for {name}")
+    return sources
+
+
+class LazySelectedImporter(ModuleType):
+    """Expose selected module globals and resolve deferred exports on demand."""
+
+    def __new__(
+        cls,
+        module_name: str,
+        module_globals: dict[str, Any],
+        imported_structure: Optional[dict[str, list[str]]] = None,
+    ) -> "LazySelectedImporter":
+        """Reuse the registered proxy even when reload redefines its class."""
+        existing = sys.modules.get(module_name)
+        if existing is not None and (type(existing).__module__, type(existing).__qualname__) == (
+            cls.__module__,
+            cls.__qualname__,
+        ):
+            ModuleType.__setattr__(existing, "__class__", cls)
+            return cast("LazySelectedImporter", existing)
+        return super().__new__(cls)
+
     def __init__(
         self,
         module_name: str,
         module_globals: dict[str, Any],
         imported_structure: Optional[dict[str, list[str]]] = None,
     ) -> None:
-        """Initialize a lazy selected importer.
-
-        Args:
-            module_name (str): Name of the module.
-            module_globals (dict[str, Any]): The global variables of the module.
-            imported_structure (dict[str, list[str]] | None): The structure of the imports.
-        """
+        """Validate all public sources before replacing the namespace."""
+        exports = tuple(module_globals.get("__all__", ()))
+        if _READ_ONLY.intersection(exports):
+            raise ImportError(f"Reserved export in {module_name}")
+        sources = _lazy_sources(exports, imported_structure or {})
+        directory = tuple(dict.fromkeys(get_default_dir(module_globals)))
+        namespace = ModuleType.__getattribute__(self, "__dict__") or {}
+        values = {name: module_globals[name] for name in directory if name in module_globals}
+        # reload executes in a snapshot that may still contain cached lazy values.
+        for name in sources.keys() & values.keys():
+            if name not in namespace.get("_sources", {}) or values[name] is not namespace.get(name):
+                raise ImportError(f"Conflicting sources for {name}")
+            del values[name]
+        missing = set(exports).difference(values, sources)
+        if missing:
+            raise ImportError(f"Missing exports in {module_name}: {', '.join(sorted(missing))}")
+        if "__all__" in values:
+            values["__all__"] = exports
+        namespace.clear()
         super().__init__(module_name)
-        self._extra = {k: module_globals.get(k) for k in get_default_dir(module_globals)}
-        if imported_structure is None:
-            imported_structure = {}
-        self._class_to_module = {v: k for k, values in imported_structure.items() for v in values}
-        self._imported_structure = imported_structure
-
-    def _get_module(self, module_name: str) -> ModuleType:
-        """Get a module.
-
-        Args:
-            module_name: Name of the module.
-
-        Returns:
-            The module.
-        """
-        return import_module(f".{module_name}", self.__name__)
+        namespace = ModuleType.__getattribute__(self, "__dict__")
+        namespace.update(values, _allowed=frozenset(directory), _directory=directory, _sources=sources)
 
     def __dir__(self) -> tuple[str, ...]:
-        """Return the directory.
-
-        Returns:
-            The directory.
-        """
-        return tuple(self._extra)
+        """Include unresolved exports without importing them."""
+        return ModuleType.__getattribute__(self, "_directory")
 
     def __getattribute__(self, item: str) -> Any:
-        """Get an attribute."""
-        if item in (
-            "_class_to_module",
-            "_imported_structure",
-            "_extra",
-            "_get_module",
-            "__spec__",
-            "__firstlineno__",
-            "__reduce__",
-            "__dir__",
-            "__getattribute__",
-            # "__dict__",
-        ):
-            return super().__getattribute__(item)
-        if item in (_extra := super().__getattribute__("_extra")):
-            return super().__getattribute__(item)
-        if item == "__dict__":
-            return _extra
-        raise AttributeError(f'Module "{super().__getattribute__("__name__")}" has no attribute "{item}".')
+        """Resolve only visible names and expose a shallow namespace snapshot."""
+        namespace = ModuleType.__getattribute__(self, "__dict__")
+        if item in namespace["_allowed"]:
+            if item in namespace:
+                return namespace[item]
+            if item in namespace["_sources"]:
+                module, is_member = namespace["_sources"][item]
+                loaded = import_module(f".{module}", namespace["__name__"])
+                value = getattr(loaded, item) if is_member else loaded
+                namespace[item] = value
+                return value
+        elif item == "__dict__":
+            return {key: namespace[key] for key in namespace["_directory"] if key in namespace}
+        elif item in ("__dir__", "__reduce__", "__reduce_ex__"):
+            return ModuleType.__getattribute__(self, item)
+        raise AttributeError(f'Module "{namespace.get("__name__")}" has no attribute "{item}".')
 
-    def __getattr__(self, item: str) -> Any:
-        """Get an attribute."""
-        if item not in self._extra:
-            raise AttributeError(f'Module "{self.__name__}" has no attribute "{item}".')
-        if item in self._class_to_module:
-            value = getattr(self._get_module(self._class_to_module[item]), item)
-        elif item in self._imported_structure:
-            value = self._get_module(item)
-        else:
-            return self._extra[item]
-        setattr(self, item, value)
-        return value
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Allow replacements except for protected state."""
+        if name in _READ_ONLY:
+            raise AttributeError(f"{name} is read-only")
+        super().__setattr__(name, value)
 
-    def __reduce__(self) -> tuple[type["LazySelectedImporter"], tuple[str, Optional[str], dict[str, list[str]]]]:
-        """Return the reduced form for pickling."""
-        return self.__class__, (self.__name__, self.__file__, self._imported_structure)
+    def __delattr__(self, name: str) -> None:
+        """Allow deletion of ordinary exports."""
+        if name in _READ_ONLY:
+            raise AttributeError(f"{name} is read-only")
+        super().__delattr__(name)
+
+    def __reduce__(self) -> Any:
+        """Reject serialization like a native module."""
+        raise TypeError("Cannot pickle a module")
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> Any:
+        """Reject serialization like a native module."""
+        raise TypeError("Cannot pickle a module")
 
 
 class LazyModuleImporter(ModuleType):
-    """Module wrapper for lazy import.
-
-    This class wraps the specified modules and lazily imports them only when accessed.
-    Otherwise, `import optuna` is slowed down by importing all submodules and
-    dependencies even if not required.
-    Within this project's usage, importlib override this module's attribute on the first
-    access and the imported submodule is directly accessed from the second access.
-    """
+    """Import a module on the first missing attribute lookup and reuse its namespace on later lookups."""
 
     def __init__(self, module_name: str) -> None:
         """Initialize a lazy module importer."""
@@ -182,15 +196,12 @@ class _DeferredImportExceptionContextManager:
         """Exit the context manager."""
         if isinstance(exc_value, ImportError):
             message = (
-                f"Tried to import '{exc_value.name}' but failed. Please make sure that the package is "
-                f"installed correctly to use this feature. Actual error: {exc_value}."
+                f"Import failed for {exc_value.name!r}: {exc_value}"
+                if exc_value.name
+                else f"Import failed: {exc_value}"
             )
         elif isinstance(exc_value, SyntaxError):
-            message = (
-                f"Tried to import a package but failed due to a syntax error in {exc_value.filename}. "
-                f"Please make sure that the Python version is correct to use this feature. "
-                f"Actual error: {exc_value}."
-            )
+            message = f"Import failed with a syntax error: {exc_value}"
         else:
             return None
         self._deferred = (exc_value, message)
@@ -198,7 +209,7 @@ class _DeferredImportExceptionContextManager:
 
     @property
     def is_successful(self) -> bool:
-        """Return whether the context manager has caught any exceptions.
+        """Return whether the import completed without a deferred error.
 
         Returns:
             :obj:`True` if no exceptions are caught, :obj:`False` otherwise.
@@ -207,10 +218,10 @@ class _DeferredImportExceptionContextManager:
         return self._deferred is None
 
     def check(self) -> None:
-        """Check whether the context manger has caught any exceptions.
+        """Raise any deferred import or syntax error as an ImportError.
 
         Raises:
-            ImportError: If any exceptions are caught.
+            ImportError: If the context deferred an ImportError or SyntaxError.
         """
         if self._deferred is not None:
             exc_value, message = self._deferred
@@ -230,6 +241,4 @@ __all__ = ["DEFAULT_ALLOWED_DUNDERS", "LazyModuleImporter", "LazySelectedImporte
 
 
 if not TYPE_CHECKING:
-    import sys
-
     sys.modules[__name__] = LazySelectedImporter(__name__, globals())

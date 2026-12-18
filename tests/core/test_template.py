@@ -450,7 +450,7 @@ class TestExtendStructure:
         def mock_time() -> float:
             return next(values)
 
-        with patch.dict(extend_structure.__globals__, {"time": mock_time}):
+        with patch.dict(extend_structure.__globals__, {"monotonic": mock_time}):
             data = {"nested": {"key": "value"}}
             with pytest.raises(InstantiationError, match="Maximum recursion time exceeded"):
                 extend_structure(data)
@@ -668,3 +668,99 @@ class TestParameters:
         other = Parameters.model_validate({"_default_": {"b": 2}})
         merged = base.merge(other)
         assert merged.template_kwargs["default"] == {"a": 1, "b": 2}
+
+
+def test_updated_source_uses_environment_at_first_render() -> None:
+    """Only the changed copy picks up a filter registered after copying."""
+    original = JinjaTemplate.model_validate({"_jinja_": "{{ name }}"})
+    compiled = original.template
+    updated = original.model_copy(update={"source": "{{ city | shout }}"})
+    with configure_jinja_context(filters={"shout": str.upper}):
+        assert updated(city="Paris") == "PARIS"
+        assert updated.variables == {"city"}
+        assert original.template is compiled
+        assert original.variables == {"name"}
+
+
+def test_deep_template_copy_reuses_compiled_template() -> None:
+    """Deep copying a loader preserves compilation and rendering."""
+    original = JinjaJsonTemplate.model_validate({"_jinja_json_": "[{{ value }}]"})
+    copied = original.model_copy(deep=True)
+    assert copied is not original
+    assert copied.template is original.template
+    assert copied(value=3) == [3]
+
+
+def test_shallow_copy_exposes_frozen_variables() -> None:
+    """Callers cannot mutate the variable names shared by copies."""
+    template = JinjaTemplate.model_validate({"_jinja_": "{{ first }} {{ last }}"})
+    variables = template.model_copy().variables
+    assert isinstance(variables, frozenset)
+    assert variables == {"first", "last"}
+
+
+def test_parameters_merge_before_applying_shared_values() -> None:
+    """Shared values reach new groups and override local values across sources."""
+    merged = Parameters.create(
+        {"_shared_": {"region": "west"}, "app": {"port": 80, "host": "localhost"}},
+        {"app": {"port": 443}, "worker": {"region": "east"}},
+    )
+    assert merged.template_kwargs == {
+        "default": {"region": "west"},
+        "app": {"region": "west", "port": 443, "host": "localhost"},
+        "worker": {"region": "west"},
+    }
+
+
+def test_parameters_reject_cross_source_default_shared_conflict() -> None:
+    """Merging separately valid sources must detect duplicate default keys."""
+    with pytest.raises(ValueError, match="Duplicate keys found"):
+        Parameters.create({"_default_": {"port": 80}}, {"_shared_": {"port": 443}})
+
+
+def test_template_kwargs_reflect_current_parameters() -> None:
+    """A previous expansion cannot hide edits or field replacements."""
+    params = Parameters.model_validate({"_shared_": {"region": "west"}})
+    assert params.template_kwargs["default"] == {"region": "west"}
+    params.shared["region"] = "east"
+    params = params.model_copy(update={"default": {"port": 80}})
+    assert params.template_kwargs["default"] == {"region": "east", "port": 80}
+
+
+@pytest.mark.parametrize("static", [{}, {"port": 80}])
+def test_ordered_template_mapping_preserves_type(static: dict[str, int]) -> None:
+    """Both replacement and merging retain the original mapping type."""
+    data = OrderedDict({"_jinja_yaml_": "host: localhost", **static})
+    result = extend_structure(data)
+    assert isinstance(result, OrderedDict)
+    assert result == {"host": "localhost", **static}
+
+
+@pytest.mark.parametrize(
+    ("loader", "alias"), [(JinjaYamlTemplate, "_jinja_yaml_"), (JinjaJsonTemplate, "_jinja_json_")]
+)
+def test_loader_round_trip_accepts_default_pipe(
+    loader: type[JinjaTemplate], alias: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A serialized loader must recognize its own default pipe."""
+    original = loader.model_validate({alias: "[1]"})
+    restored = loader.model_validate(original.model_dump(by_alias=True))
+    assert restored() == [1]
+    assert "Ignoring custom pipe" not in caplog.text
+
+
+def test_sequence_mapping_keeps_type_when_merging_template() -> None:
+    """A mapping inside a sequence retains its type and static fields."""
+    item = OrderedDict({"_jinja_yaml_": "host: localhost", "region": "west"})
+    result = extend_structure([item])
+    assert result == [{"host": "localhost", "region": "west"}]
+    assert isinstance(result[0], OrderedDict)
+
+
+def test_ordered_mapping_can_be_replaced_by_scalar_or_merged_in_sequence() -> None:
+    """Only mapping results should use the original mapping constructor."""
+    assert extend_structure(OrderedDict(_jinja_json_="42")) == 42
+    item = OrderedDict(_jinja_json_='{"x": 1}', y=2)
+    result = extend_structure([item])
+    assert isinstance(result[0], OrderedDict)
+    assert list(result[0].items()) == [("y", 2), ("x", 1)]

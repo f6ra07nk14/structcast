@@ -272,14 +272,14 @@ class MultiplyPattern(BasePattern):
     
     def build(self, result: Optional[PatternResult] = None) -> PatternResult:
         """Build the pattern by multiplying the last result."""
-        res_t, ptns, runs, depth, start = validate_pattern_result(result)
+        res_t, ptns, runs, depth, deadline = validate_pattern_result(result)
         if not runs:
             raise InstantiationError("No value to multiply.")
         runs, last = runs[:-1], runs[-1]
         if not isinstance(last, (int, float)):
             raise InstantiationError(f"Cannot multiply non-numeric type: {type(last).__name__}")
         new_value = last * self.factor
-        return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, start=start)
+        return res_t(patterns=ptns + [self], runs=runs + [new_value], depth=depth, deadline=deadline)
 
 # 2. Register the custom pattern
 register_pattern(MultiplyPattern)

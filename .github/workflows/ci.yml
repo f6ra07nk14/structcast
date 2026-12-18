@@ -52,31 +52,15 @@ jobs:
 
       - name: Check for Docker file changes
         id: check-docker
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            # For PRs, check changes between base and head
-            if git diff --name-only origin/${{ github.base_ref }}...${{ github.sha }} | grep -E '(docker/|uv\.lock)'; then
-              echo "changed=true" >> $GITHUB_OUTPUT
-              echo "Docker files changed detected"
-            else
-              echo "changed=false" >> $GITHUB_OUTPUT
-              echo "No Docker file changes detected"
-            fi
+          # Include the entire push so an earlier matrix update also rebuilds the image.
+          if git rev-parse --verify --quiet "$BASE_SHA^{commit}" >/dev/null &&
+             git diff --quiet "$BASE_SHA" HEAD -- docker/ uv.lock pyproject.toml tox.ini; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           else
-            # For push events, check the latest commit
-            if git rev-parse HEAD~1 >/dev/null 2>&1; then
-              if git diff --name-only HEAD~1 HEAD | grep -E '(docker/|uv\.lock)'; then
-                echo "changed=true" >> $GITHUB_OUTPUT
-                echo "Docker files changed detected"
-              else
-                echo "changed=false" >> $GITHUB_OUTPUT
-                echo "No Docker file changes detected"
-              fi
-            else
-              # First commit, assume Docker files changed
-              echo "changed=true" >> $GITHUB_OUTPUT
-              echo "First commit - Docker files assumed changed"
-            fi
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check if branch-latest image exists
@@ -187,7 +171,7 @@ jobs:
           export HOME="$(pwd)"
           # Ensure UV uses the pre-populated cache from Docker image
           export XDG_CACHE_HOME=/app/.cache
-          tox run-parallel --parallel all
+          tox run-parallel --parallel auto --skip-missing-interpreters false
 
   # Delete Branch Job: Automatically delete PR branch after successful merge
   delete-branch:
