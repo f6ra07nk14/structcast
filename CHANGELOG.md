@@ -1,3 +1,27 @@
+## [3.0.1](https://github.com/f6ra07nk14/structcast/compare/v3.0.0...v3.0.1) (2026-12-21)
+
+
+### 📔 Docs
+
+* describe atomic replacement effects, single-use placeholders and lazy import attribution ([c13b633](https://github.com/f6ra07nk14/structcast/commit/c13b633ec27ba0cb6d66180f2e01d9eb00231aaf))
+* **utils:** describe LazySelectedImporter reuse of registered modules ([115de07](https://github.com/f6ra07nk14/structcast/commit/115de0728a8d08d7146483fdc1f6f535f47a54c6))
+
+
+### 🔧 Fixes
+
+* **specifier:** remove skipped entries before applying their own pipe ([f1945d6](https://github.com/f6ra07nk14/structcast/commit/f1945d619ebb5720fff4d275104fb412471338ba))
+
+
+### 🔨 Refactor
+
+* remove unused YAML manager instance parameter and duplicate construct kwargs ([3be5435](https://github.com/f6ra07nk14/structcast/commit/3be5435411e1b40b8f543fa26dcfaceef5df37dc))
+* **template:** remove unused JinjaSettings raise_error field ([2864105](https://github.com/f6ra07nk14/structcast/commit/2864105170b3a4f38605473efffb16bf9ceea6fa))
+
+
+### 🚨 Tests
+
+* pin shared deadlines, pipe round trips, parameter merge order and lazy module attributes ([8bd161b](https://github.com/f6ra07nk14/structcast/commit/8bd161bff51b459f2f06ca9de145ccc547b1e66f))
+
 ## [3.0.0](https://github.com/f6ra07nk14/structcast/compare/v2.1.0...v3.0.0) (2026-12-18)
 
 
