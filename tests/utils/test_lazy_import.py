@@ -233,3 +233,47 @@ def test_selected_copy_and_pickle_raise_type_error(transform: Callable[[Any], An
     module = LazySelectedImporter("sample", {"__name__": "sample", "__all__": []})
     with pytest.raises(TypeError):
         transform(module)
+
+
+def test_selected_internal_state_is_not_a_module_attribute() -> None:
+    """Expose only __all__ names and module protocol attributes, never the importer's own bookkeeping."""
+    module = LazySelectedImporter("sample", {"__name__": "sample", "__all__": ["a"], "a": 1})
+    for name in ("_sources", "_allowed", "_directory"):
+        assert not hasattr(module, name), name
+
+
+@pytest.mark.parametrize("name", ["_sources", "__class__"])
+def test_selected_rejects_reserved_export(name: str) -> None:
+    """Refuse exports that would shadow protected importer state."""
+    with pytest.raises(ImportError, match="Reserved export"):
+        LazySelectedImporter("sample", {"__name__": "sample", "__all__": [name], name: 1})
+
+
+def test_selected_reload_refreshes_cached_lazy_exports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop cached lazy values on reload, but reject a reload that rebinds a lazy export."""
+    package_dir = tmp_path / "reload_pkg"
+    package_dir.mkdir()
+    init = package_dir / "__init__.py"
+    body = (
+        "import sys\n"
+        "from structcast.utils.lazy_import import LazySelectedImporter\n"
+        "__all__ = ['Foo']\n"
+        "sys.modules[__name__] = LazySelectedImporter(__name__, globals(), {'sub': ['Foo']})\n"
+    )
+    init.write_text(body)
+    (package_dir / "sub.py").write_text("class Foo:\n    pass\n")
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        package = importlib.import_module("reload_pkg")
+        stale = package.Foo
+        importlib.reload(sys.modules["reload_pkg.sub"])
+        assert importlib.reload(package) is package
+        assert package.Foo is not stale
+        assert package.Foo is sys.modules["reload_pkg.sub"].Foo
+        init.write_text(body.replace("__all__", "Foo = None\n__all__"))
+        with pytest.raises(ImportError, match="Conflicting sources for Foo"):
+            importlib.reload(package)
+    finally:
+        sys.modules.pop("reload_pkg", None)
+        sys.modules.pop("reload_pkg.sub", None)

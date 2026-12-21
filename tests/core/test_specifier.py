@@ -3,6 +3,7 @@
 from collections import OrderedDict, defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager
+from time import monotonic
 from typing import Any, Optional, Union
 
 from pydantic import BaseModel, ValidationError
@@ -1134,7 +1135,7 @@ def test_nested_source_named_obj_survives_deferred_round_trip() -> None:
 
 @pytest.mark.parametrize("enabled", [True, False])
 def test_raw_options_survive_copy_and_serialization(enabled: bool) -> None:
-    """Explicit False also overrides the global setting."""
+    """An explicit option, including False, survives copying and serialization."""
     original = RawSpec.model_validate("a")
     assert original.model_dump() == "a"
     assert original.construct_kwargs["support_object_pattern"] is None
@@ -1258,3 +1259,31 @@ def test_nested_spec_does_not_reinterpret_invalid_pipe_as_data(invalid: Any) -> 
     """A nested wrapper remains a spec even if its pipe is malformed."""
     with pytest.raises(ValidationError):
         FlexSpec.model_validate({"_spec_": {"_spec_": "x", "_pipe_": invalid}})
+
+
+def test_construct_honours_shared_deadline() -> None:
+    """A deadline shared by nested traversals must not be reset by the nested call."""
+    with pytest.raises(SpecError, match="time exceeded"):
+        construct({"a": 1}, convert_spec("a"), __deadline__=monotonic() - 1)
+
+
+def test_wrapped_object_pattern_list_with_pipe_survives_round_trip() -> None:
+    """A serialized FlexSpec whose source is an object pattern must reload as that pattern, not as source paths."""
+    model = FlexSpec.model_validate(
+        {"_spec_": ["_obj_", {"_addr_": "builtins.str"}], "_pipe_": ["_obj_", {"_addr_": "builtins.repr"}]}
+    )
+    for spec in (model, FlexSpec.model_validate(model.model_dump())):
+        assert spec({}) == repr(str)
+
+
+def test_wrapped_object_pattern_mapping_builds_object() -> None:
+    """An object pattern mapping under an explicit _spec_ builds the object instead of reading data paths."""
+    model = FlexSpec.model_validate({"_spec_": {"_obj_": [{"_addr_": "dict"}]}})
+    assert isinstance(model.structure, ObjectSpec)
+    assert model({"dict": 1}) is dict
+
+
+def test_rawspec_pipe_survives_round_trip() -> None:
+    """A pipe alone must keep the wrapper form, otherwise serialization silently drops it."""
+    model = RawSpec.model_validate({"_spec_": "a", "_pipe_": ["_obj_", {"_addr_": "str"}]})
+    assert RawSpec.model_validate(model.model_dump())({"a": 5}) == "5"
