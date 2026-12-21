@@ -90,7 +90,8 @@ its variables as a frozen set. New compilations use the current environment.
 
 StructCast reuses its default YAML instance for sequential operations, isolates overlapping operations and discards
 failed instances. Callers manage the lifetime and concurrency of instances they supply. File output replaces the
-resolved destination after a successful write. Caller-owned streams receive output directly and cannot be rolled back.
+resolved destination after a successful write, so its directory must be writable and hard links to it keep the old
+content. Caller-owned streams receive output directly and cannot be rolled back.
 
 ## Public module member
 

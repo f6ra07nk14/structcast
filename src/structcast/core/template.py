@@ -415,6 +415,8 @@ def extend_structure(
         template_kwargs (dict[str, dict[str, Any]] | Parameters | None):
             A mapping of template group names to keyword arguments for rendering, or a `Parameters` instance.
         default (str): The default template group name to use when none is specified.
+        __depth__ (int): Internal recursion depth counter. DO NOT set manually.
+        __deadline__ (float | None): Internal absolute monotonic deadline. DO NOT set manually.
 
     Returns:
         Any: The extended data structure with Jinja templates resolved.
