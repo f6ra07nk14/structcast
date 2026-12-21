@@ -14,6 +14,7 @@ from structcast.core.exceptions import InstantiationError, SpecError
 from structcast.core.instantiator import ObjectPattern
 from structcast.core.specifier import (
     SPEC_CONSTANT,
+    SPEC_SKIP,
     FlexSpec,
     ObjectSpec,
     RawSpec,
@@ -1158,6 +1159,30 @@ def test_flex_pipe_runs_once_after_skip(deferred: bool) -> None:
         assert model({"y": 3})({"x": 2}) == 8
     else:
         assert model({"x": 2, "y": 3}) == 8
+
+
+_LEN_PIPE = ["_obj_", {"_addr_": "len"}]
+
+
+@pytest.mark.parametrize(
+    ("spec", "data", "expected"),
+    [
+        ({"k": {"_spec_": "skip:", "_pipe_": _LEN_PIPE}, "j": "x"}, {"x": 1}, {"j": 1}),
+        ([{"_spec_": "skip:", "_pipe_": _LEN_PIPE}, "x"], {"x": 1}, [1]),
+        ({"n": {"k": {"_spec_": "skip:", "_pipe_": _LEN_PIPE}}}, {}, {"n": {}}),
+        ({"k": "skip:", "j": "x"}, {"x": 1}, {"j": 1}),
+        ({"_spec_": "skip:", "_pipe_": _LEN_PIPE}, {}, SPEC_SKIP),
+    ],
+)
+def test_skipped_entry_is_removed_before_its_own_pipe(spec: Any, data: Any, expected: Any) -> None:
+    """CONTEXT.md: "A skipped entry is removed before its own pipe runs." len would otherwise count the sentinel."""
+    assert FlexSpec.model_validate(spec)(data) == expected
+
+
+def test_skipped_placeholder_is_removed_before_its_own_pipe() -> None:
+    """CONTEXT.md: "A skipped entry is removed before its own pipe runs." An empty placeholder resolves to skip."""
+    model = FlexSpec.model_validate({"k": {"_spec_": "placeholder:", "_pipe_": _LEN_PIPE}, "j": "x"})
+    assert model({"x": 1})({"x": 2}) == {"j": 1}
 
 
 def test_access_reads_once_and_copies_only_the_final_value() -> None:

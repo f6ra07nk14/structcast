@@ -464,6 +464,8 @@ _ALIAS_PIPE = "_pipe_"
 
 
 def _casting(value: Any, *, pipe: list[Callable[[Any], Any]]) -> Any:
+    if isinstance(value, str) and value == SPEC_SKIP:
+        return value  # A skipped entry is removed by its container, so its own pipe must not see the sentinel.
     for call in pipe:
         value = unroll_call(value, call=call)
     return value
