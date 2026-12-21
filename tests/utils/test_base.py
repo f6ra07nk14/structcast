@@ -13,8 +13,8 @@ import uuid
 
 import pytest
 from ruamel.yaml import YAML
-from ruamel.yaml.constructor import ConstructorError
-from ruamel.yaml.representer import RepresenterError
+from ruamel.yaml.constructor import ConstructorError, SafeConstructor
+from ruamel.yaml.representer import RepresenterError, SafeRepresenter
 
 import structcast.utils.base as base_module
 from structcast.utils.base import (
@@ -544,7 +544,7 @@ def test_yaml_manager_load_representer_with_string_address() -> None:
     """Test load_representer string-address path builds the expected tag."""
     address = "tests.utils.test_base.YAMLDumpDefaultTagClass"
     manager = base_module.dump_yaml.__globals__["_YamlManager"]()
-    manager.load_representer(None, {address})
+    manager.load_representer({address})
     stream = StringIO()
     manager.instance.dump(YAMLDumpDefaultTagClass("value"), stream)
     assert f"!{address}" in stream.getvalue()
@@ -617,7 +617,7 @@ class TestImportTargetValidation:
     """Test that import_from_address validates the target, treating the module path as trusted input."""
 
     def test_module_path_is_trusted(self) -> None:
-        """Test module paths are no longer gated, since configuration is trusted input."""
+        """Test module paths are not checked against an allowlist or blocklist, since configuration is trusted input."""
         assert import_from_address("os.system") is os.system
 
     def test_module_path_with_underscore_part_is_allowed(self) -> None:
@@ -640,6 +640,22 @@ class TestImportTargetValidation:
         """Test target validation honours the globally configured checks, not just the keyword arguments."""
         with configure_security_context(protected_member_check=False):
             assert import_from_address("os._exit") is os._exit
+
+    @pytest.mark.parametrize(
+        ("address", "match"),
+        [("__class__.x", "Dangerous dunder"), ("1bad.x", "Invalid module path"), ("a-b.x", "Invalid module path")],
+    )
+    def test_unsafe_module_path_is_rejected_before_import(
+        self, address: str, match: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test unsafe module paths fail before importing, since importing executes module code."""
+
+        def fail_import(name: str) -> None:
+            raise AssertionError(f"Imported {name!r}")
+
+        monkeypatch.setitem(import_from_address.__globals__, "import_module", fail_import)
+        with pytest.raises(SecurityError, match=match):
+            import_from_address(address)
 
 
 @pytest.mark.parametrize("parallel", [False, True], ids=["reentrant", "parallel"])
@@ -667,6 +683,40 @@ def test_default_yaml_recovers_after_dump_failure() -> None:
     with pytest.raises(RepresenterError):
         dump_yaml_to_string(range(2))
     assert load_yaml_from_string(dump_yaml_to_string({"valid": True})) == {"valid": True}
+
+
+def test_default_yaml_is_released_after_each_operation() -> None:
+    """Sequential operations reuse the default instance only if each one releases it, even after a failure."""
+    lock = load_yaml_from_string.__globals__["_yaml_lock"]
+    load_yaml_from_string("a: 1")
+    assert not lock.locked()
+    with pytest.raises(RepresenterError):
+        dump_yaml_to_string(range(2))
+    assert not lock.locked()
+
+
+def test_supplied_yaml_keeps_caller_registrations() -> None:
+    """A supplied instance is caller-managed, so its own tags and "!" resolver win over structcast's defaults."""
+
+    class Point:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+    # Register on subclasses: ruamel registers on the class, which would leak into every safe instance.
+    class Representer(SafeRepresenter):
+        pass
+
+    class Constructor(SafeConstructor):
+        pass
+
+    Constructor.add_multi_constructor("!", lambda constructor, suffix, node: ("caller", suffix))
+    instance = YAML(typ="safe", pure=True)
+    instance.Representer, instance.Constructor = Representer, Constructor
+    instance.register_class(Point)
+    output = StringIO()
+    dump_yaml(Point(1), output, instance=instance)
+    assert output.getvalue().startswith("!Point ")
+    assert load_yaml_from_stream("!os.getcwd {}", instance=instance) == ("caller", "os.getcwd")
 
 
 def test_yaml_representer_stays_on_supplied_instance() -> None:

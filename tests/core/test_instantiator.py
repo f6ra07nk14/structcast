@@ -931,3 +931,40 @@ def test_recursive_chain_fails_before_execution() -> None:
     chain.append(chain)
     with pytest.raises(ValidationError, match="depth"):
         instantiate(chain)
+
+
+def test_nested_steps_do_not_start_after_caller_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Share the caller's deadline with every nested chain and argument traversal."""
+    now = 0.0
+    calls: list[float] = []
+
+    def finish(delay: float) -> float:
+        nonlocal now
+        now += delay
+        calls.append(delay)
+        return delay
+
+    monkeypatch.setattr(math, "sqrt", finish)
+    late = ["_obj_", {"_addr_": "math.sqrt"}, {"_call_": [2.0]}]
+    after = ["_obj_", {"_addr_": "math.sqrt"}, {"_call_": [0.0]}]
+    with patch.dict(instantiate.__globals__, {"monotonic": lambda: now}):
+        with pytest.raises(InstantiationError, match="recursion time"):
+            instantiate(["_obj_", {"_addr_": "list"}, {"_call_": [[late, after]]}], __deadline__=1.0)
+    assert calls == [2.0]
+
+
+def test_obj_marker_after_first_item_is_data() -> None:
+    """Only a leading _obj_ declares a chain, so later markers stay ordinary data."""
+    assert instantiate(["x", "_obj_"]) == ["x", "_obj_"]
+
+
+def test_shared_argument_alias_cannot_bypass_depth_limit() -> None:
+    """Count an already copied argument's height when it reappears deeper."""
+    leaf: list[Any] = []
+    for _ in range(MAX_RECURSION_DEPTH // 2 + 10):
+        leaf = [leaf]
+    deep = leaf
+    for _ in range(MAX_RECURSION_DEPTH // 2):
+        deep = [deep]
+    with pytest.raises(ValidationError, match="Maximum recursion depth exceeded"):
+        CallPattern.model_validate({"_call_": {"a": leaf, "b": deep}})

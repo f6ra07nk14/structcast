@@ -74,10 +74,11 @@ successful return cannot interrupt a running callback or undo its effects.
 ## Placeholder and pipe
 
 A placeholder defers construction until another input is supplied. A pipe is an ordered tuple of object patterns
-applied once to the completed value at its own level, after skipped entries have been removed. The serialized
-form still accepts a single pattern or a list. Replacing a validated source or pipe invalidates its derived cache.
-Use field names and validated values for `model_copy(update=...)`. Validate raw configuration with `model_validate()`.
-Direct edits inside nested pattern arguments or spec containers do not invalidate cached results.
+applied once to the completed value at its own level, after skipped entries have been removed. A skipped entry
+bypasses its own pipe and is removed by its container. The serialized form still accepts a single pattern or a list.
+Replacing a validated source or pipe invalidates its derived cache. Use field names and validated values for
+`model_copy(update=...)`. Validate raw configuration with `model_validate()`. Direct edits inside nested pattern
+arguments or spec containers do not invalidate cached results.
 
 ## Template group
 
@@ -90,7 +91,8 @@ its variables as a frozen set. New compilations use the current environment.
 
 StructCast reuses its default YAML instance for sequential operations, isolates overlapping operations and discards
 failed instances. Callers manage the lifetime and concurrency of instances they supply. File output replaces the
-resolved destination after a successful write. Caller-owned streams receive output directly and cannot be rolled back.
+resolved destination after a successful write, so its directory must be writable and hard links to it keep the old
+content. Caller-owned streams receive output directly and cannot be rolled back.
 
 ## Public module member
 

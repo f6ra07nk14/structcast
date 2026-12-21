@@ -46,7 +46,12 @@ def _lazy_sources(exports: tuple[str, ...], structure: dict[str, list[str]]) -> 
 
 
 class LazySelectedImporter(ModuleType):
-    """Expose selected module globals and resolve deferred exports on demand."""
+    """Expose selected module globals and resolve deferred exports on demand.
+
+    Constructing it with the name of a module already registered in ``sys.modules`` under this class
+    reuses and re-initializes that live module: identity survives ``importlib.reload``, while its
+    exports and metadata are replaced by the new ones.
+    """
 
     def __new__(
         cls,

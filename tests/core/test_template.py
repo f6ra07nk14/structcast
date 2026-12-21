@@ -9,6 +9,7 @@ from unittest.mock import patch
 from jinja2 import Environment, StrictUndefined, TemplateSyntaxError, Undefined, UndefinedError
 from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
+from pydantic import ValidationError
 import pytest
 
 from structcast.core.constants import MAX_RECURSION_DEPTH, MAX_RECURSION_TIME
@@ -17,6 +18,7 @@ from structcast.core.exceptions import (
     SpecError,
     StructuredExtensionError,
 )
+from structcast.core.instantiator import ObjectPattern
 from structcast.core.template import (
     JinjaJsonTemplate,
     JinjaSettings,
@@ -67,7 +69,6 @@ class TestJinjaSettings:
         assert settings.undefined_type == StrictUndefined
         assert settings.trim_blocks is True
         assert settings.lstrip_blocks is True
-        assert settings.raise_error is True
         assert settings.extensions == ["jinja2.ext.loopcontrols"]
 
     def test_jinja_settings_custom(self) -> None:
@@ -76,13 +77,11 @@ class TestJinjaSettings:
             environment_type=Environment,
             trim_blocks=False,
             lstrip_blocks=False,
-            raise_error=False,
             extensions=["jinja2.ext.do"],
         )
         assert settings.environment_type == Environment
         assert settings.trim_blocks is False
         assert settings.lstrip_blocks is False
-        assert settings.raise_error is False
         assert settings.extensions == ["jinja2.ext.do"]
 
     def test_configure_jinja_with_settings(self) -> None:
@@ -764,3 +763,52 @@ def test_ordered_mapping_can_be_replaced_by_scalar_or_merged_in_sequence() -> No
     result = extend_structure([item])
     assert isinstance(result[0], OrderedDict)
     assert list(result[0].items()) == [("y", 2), ("x", 1)]
+
+
+@pytest.mark.parametrize("alias", ["_shared_", "_default_"])
+def test_parameters_later_source_wins(alias: str) -> None:
+    """CONTEXT.md: merge like groups in input order, with later values winning."""
+    merged = Parameters.create({alias: {"port": 80}}, {alias: {"port": 443}})
+    assert merged.template_kwargs["default"] == {"port": 443}
+
+
+def test_extend_structure_checks_deadline_before_successful_return() -> None:
+    """CONTEXT.md: checks at node entry and before successful return."""
+    clock = iter([0, 0, MAX_RECURSION_TIME + 1])  # start, node entry, before return
+    with patch.dict(extend_structure.__globals__, {"monotonic": clock.__next__}):
+        with pytest.raises(InstantiationError, match="Maximum recursion time exceeded"):
+            extend_structure("leaf")
+
+
+def test_extend_structure_checks_deadline_before_rendering() -> None:
+    """An expired deadline stops traversal before the next template renders."""
+    clock = iter([0, MAX_RECURSION_TIME + 1])  # start, node entry
+    with patch.dict(extend_structure.__globals__, {"monotonic": clock.__next__}):
+        with pytest.raises(InstantiationError, match="Maximum recursion time exceeded"):
+            extend_structure({"_jinja_yaml_": "{{ undefined_name }}"})
+
+
+@pytest.mark.parametrize(
+    ("pipe", "ignored"),
+    [
+        (ObjectPattern.model_validate(["_obj_", {"_addr_": "json.loads"}]), False),
+        ({"_obj_": [{"_addr_": "json.loads"}]}, False),
+        ("json.loads", True),
+        (["not_obj", ["_addr_", "json.loads"]], True),
+        ({"_obj_": [{"_addr_": "json.loads"}], "extra": 1}, True),
+        (["_obj_", {"_addr_": "json.loads"}, {"_addr_": "json.loads"}], True),
+    ],
+)
+def test_json_loader_warns_only_for_pipes_other_than_its_own(
+    pipe: Any, ignored: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only a pipe equivalent to the fixed loader pipe is accepted without a warning."""
+    template = JinjaJsonTemplate.model_validate({"_jinja_json_": "[1]", "_jinja_pipe_": pipe})
+    assert template() == [1]
+    assert ("Ignoring custom pipe in JinjaJsonTemplate" in caplog.text) is ignored
+
+
+def test_json_loader_reports_non_mapping_input() -> None:
+    """Unsupported input reaches Pydantic unchanged, so the error names the user's value."""
+    with pytest.raises(ValidationError, match="input_value=5"):
+        JinjaJsonTemplate.model_validate(5)

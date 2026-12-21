@@ -464,6 +464,8 @@ _ALIAS_PIPE = "_pipe_"
 
 
 def _casting(value: Any, *, pipe: list[Callable[[Any], Any]]) -> Any:
+    if isinstance(value, str) and value == SPEC_SKIP:
+        return value  # A skipped entry is removed by its container, so its own pipe must not see the sentinel.
     for call in pipe:
         value = unroll_call(value, call=call)
     return value
@@ -579,6 +581,12 @@ class _Spec(WithPipe, ABC):
 
 @dataclass
 class _Constructor:
+    """Deferred constructor that consumes one input per call until all placeholders are resolved.
+
+    It is single-use and stateful: each call until completion mutates it. Afterwards every call ignores
+    the new input and re-applies the pipe to the value converted from the earlier inputs.
+    """
+
     spec: Any
     convert_spec: Callable[[Any, Any], Any]
     self_depth: int
@@ -672,15 +680,7 @@ class RawSpec(_Spec):
         return self._convert(data, self.spec)
 
     def _convert(self, data: Any, spec: Any) -> Any:
-        return construct(
-            data,
-            spec,
-            return_type=self.return_type,
-            support_basemodel=self.support_basemodel,
-            support_attribute=self.support_attribute,
-            support_object_pattern=self.support_object_pattern,
-            raise_error=self.raise_error,
-        )
+        return construct(data, spec, **self.construct_kwargs)
 
     def _constructor(self, total_depth: int) -> Callable[[Any], Any]:
         return _Constructor(

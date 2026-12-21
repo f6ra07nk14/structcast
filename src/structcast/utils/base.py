@@ -114,9 +114,8 @@ class _YamlManager:
             representer.yaml_representers = dict(representer.yaml_representers)
         representer.yaml_representers.setdefault(cls, to_yaml_fn)
 
-    def load_representer(self, instance: Optional[YAML], addresses: set[Union[str, type]]) -> "_YamlManager":
+    def load_representer(self, addresses: set[Union[str, type]]) -> "_YamlManager":
         """Reload the YAML representer if not already reloaded."""
-        self_ = self if instance is None else _YamlManager(instance=instance)
         for addr in addresses:
             if isinstance(addr, str):
                 tag: str = f"!{addr}"
@@ -127,20 +126,19 @@ class _YamlManager:
                 module_name, target = addr.__module__, addr.__name__
                 tag = getattr(addr, "yaml_tag", f"!{module_name}.{target}")
                 to_yaml_fn = getattr(addr, "to_yaml", None)
-            self_.add_representer(tag, cls, to_yaml_fn)
-        return self_
+            self.add_representer(tag, cls, to_yaml_fn)
+        return self
 
-    def load_constructor(self, instance: Optional[YAML]) -> "_YamlManager":
+    def load_constructor(self) -> "_YamlManager":
         """Register the constructor resolving "!<address>" tags on demand."""
-        self_ = self if instance is None else _YamlManager(instance=instance)
-        constructor = self_.instance.constructor
+        constructor = self.instance.constructor
         if "yaml_multi_constructors" not in vars(constructor):
             # ruamel's add_multi_constructor is a classmethod, so it would register on the constructor's class
             # (usually SafeConstructor itself) and make every YAML(typ="safe") instance in the process resolve
             # "!<address>" tags through structcast. Shadow the class registry with a per-instance copy instead.
             constructor.yaml_multi_constructors = dict(constructor.yaml_multi_constructors)
         constructor.yaml_multi_constructors.setdefault("!", _construct_from_address)
-        return self_
+        return self
 
 
 _allowed_directories: list[Path] = []
@@ -291,8 +289,6 @@ __FORMAT_PATTERN = re.compile(rf"{__FIELD_PATTERN}(?:\.{__FIELD_PATTERN})*")
 
 def _to_index(value: str) -> Union[str, int]:
     """Convert a string value to an int or unescaped string."""
-    if value.isidentifier():
-        return value
     try:
         return int(value)
     except ValueError:
@@ -550,15 +546,16 @@ def load_yaml_from_stream(stream: Union[str, IO], *, instance: Optional[YAML] = 
         Any: The loaded data from the YAML string.
     """
     with _yaml_operation(instance) as manager:
-        return manager.load_constructor(None).instance.load(stream)
+        return manager.load_constructor().instance.load(stream)
 
 
 def dump_yaml(data: Any, stream: Union[PathLike, IO], *, instance: Optional[YAML] = None) -> None:
     """Write YAML to a file or text stream.
 
     Relative paths use the same search order as load_yaml(). A successful write atomically replaces
-    the resolved file or creates a new file at the given path. Streams receive output directly and
-    may contain partial output if serialization fails.
+    the resolved file or creates a new file at the given path. The destination's directory must be
+    writable for the temporary file, and hard links to a replaced file keep the old content. Streams
+    receive output directly and may contain partial output if serialization fails.
 
     Args:
         data (Any): The data to dump.
@@ -586,7 +583,7 @@ def dump_yaml(data: Any, stream: Union[PathLike, IO], *, instance: Optional[YAML
 
     with _yaml_operation(instance) as manager:
         _find(data)
-        manager.load_representer(None, classes)
+        manager.load_representer(classes)
         if not isinstance(stream, (str, os.PathLike)):
             manager.instance.dump(data, stream)
             return

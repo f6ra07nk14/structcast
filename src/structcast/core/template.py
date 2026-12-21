@@ -46,9 +46,6 @@ class JinjaSettings:
     lstrip_blocks: bool = True
     """Whether to left-strip blocks in the Jinja template."""
 
-    raise_error: bool = True
-    """Rendering errors propagate regardless of this setting."""
-
     extensions: list[Union[str, type[Extension]]] = field(default_factory=lambda: ["jinja2.ext.loopcontrols"])
     """List of Jinja extensions to enable."""
 
@@ -415,6 +412,8 @@ def extend_structure(
         template_kwargs (dict[str, dict[str, Any]] | Parameters | None):
             A mapping of template group names to keyword arguments for rendering, or a `Parameters` instance.
         default (str): The default template group name to use when none is specified.
+        __depth__ (int): Internal recursion depth counter. DO NOT set manually.
+        __deadline__ (float | None): Internal absolute monotonic deadline. DO NOT set manually.
 
     Returns:
         Any: The extended data structure with Jinja templates resolved.
