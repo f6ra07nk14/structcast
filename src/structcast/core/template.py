@@ -46,9 +46,6 @@ class JinjaSettings:
     lstrip_blocks: bool = True
     """Whether to left-strip blocks in the Jinja template."""
 
-    raise_error: bool = True
-    """Rendering errors propagate regardless of this setting."""
-
     extensions: list[Union[str, type[Extension]]] = field(default_factory=lambda: ["jinja2.ext.loopcontrols"])
     """List of Jinja extensions to enable."""
 

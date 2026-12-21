@@ -69,7 +69,6 @@ class TestJinjaSettings:
         assert settings.undefined_type == StrictUndefined
         assert settings.trim_blocks is True
         assert settings.lstrip_blocks is True
-        assert settings.raise_error is True
         assert settings.extensions == ["jinja2.ext.loopcontrols"]
 
     def test_jinja_settings_custom(self) -> None:
@@ -78,13 +77,11 @@ class TestJinjaSettings:
             environment_type=Environment,
             trim_blocks=False,
             lstrip_blocks=False,
-            raise_error=False,
             extensions=["jinja2.ext.do"],
         )
         assert settings.environment_type == Environment
         assert settings.trim_blocks is False
         assert settings.lstrip_blocks is False
-        assert settings.raise_error is False
         assert settings.extensions == ["jinja2.ext.do"]
 
     def test_configure_jinja_with_settings(self) -> None:
